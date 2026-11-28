@@ -38,6 +38,29 @@ def _posix(path: str) -> str:
     return path.replace("\\", "/") if path else path
 
 
+# ytdl-sub's own pause after each video (throttle_protection.sleep_per_download_s)
+DEFAULT_PAUSE_S = (13.8, 28.4)
+
+
+def rate_limit_bytes(s) -> int:
+    """Settings' MB/s speed limit in bytes per second (0 = no limit). MB = 1024 KB, the
+    unit the progress panel and yt-dlp show."""
+    return int(s.rate_limit_mbps * 1024 * 1024) if s.rate_limit_mbps > 0 else 0
+
+
+def pause_per_video(s) -> tuple[float, float] | None:
+    """(min, max) seconds to pause after each video so that at most videos_per_hour are
+    downloaded (the download itself takes time too, so the real rate is a bit lower).
+    Never shorter than ytdl-sub's default pauses. None = keep ytdl-sub's default."""
+    if s.videos_per_hour <= 0:
+        return None
+    gap = 3600 / s.videos_per_hour
+    lo, hi = max(gap * 0.9, DEFAULT_PAUSE_S[0]), max(gap * 1.1, DEFAULT_PAUSE_S[1])
+    if (lo, hi) == DEFAULT_PAUSE_S:
+        return None
+    return round(lo, 1), round(hi, 1)
+
+
 def build_config(state: AppState) -> dict:
     s = state.settings
     working = s.working_dir or str(app_dir() / "working")
@@ -68,12 +91,18 @@ def build_config(state: AppState) -> dict:
         ytdl_options["cookiesfrombrowser"] = [s.cookies_browser]
     if s.max_downloads_per_run > 0:
         ytdl_options["max_downloads"] = s.max_downloads_per_run
+    if (rate := rate_limit_bytes(s)):
+        ytdl_options["ratelimit"] = rate  # yt-dlp --limit-rate
     if ytdl_options:
         base["ytdl_options"] = ytdl_options
     # ytdl-sub's built-in throttle protection (randomised sleeps between downloads)
     # is on by default and strongly recommended to avoid YouTube rate limits/bans.
     if not s.throttle_protection:
         base["overrides"]["enable_throttle_protection"] = False
+    elif (pause := pause_per_video(s)):
+        # Replaces the pause ytdl-sub takes after each video. gui_base comes after the
+        # Jellyfin preset, so these values win; the rest of throttle protection is kept.
+        base["throttle_protection"] = {"sleep_per_download_s": {"min": pause[0], "max": pause[1]}}
     if not s.keep_info_json:
         # Documented by ytdl-sub: an empty info_json_name disables the .info.json files.
         base["output_options"] = {"info_json_name": ""}

@@ -39,6 +39,8 @@ def build_command(settings: Settings, url: str, quality: str, out_dir: Path) -> 
     ]
     if settings.ffmpeg_path:
         cmd += ["--ffmpeg-location", settings.ffmpeg_path]
+    if settings.rate_limit_mbps > 0:
+        cmd += ["--limit-rate", str(int(settings.rate_limit_mbps * 1024 * 1024))]
     if settings.deno_path:
         cmd += ["--js-runtimes", f"deno:{settings.deno_path}"]
     if settings.cookies_file:
