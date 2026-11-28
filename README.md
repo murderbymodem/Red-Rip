@@ -70,6 +70,12 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   with a queue for several URLs).
 - **Stop after current video** on the Run & Schedule tab: lets the video that's downloading finish (download,
   merge, move into the library), then stops the rest of the batch. **Stop** still stops immediately.
+- **Pause / Resume** on the Run & Schedule tab: freezes the download where it is and continues from the same point.
+  (After a very long pause YouTube may drop the connection; yt-dlp then retries that video.)
+- **Slow and steady downloading** (Settings → Downloading), so YouTube rate-limits you less often:
+  - **Download speed limit** in MB/s, for channels and Quick download.
+  - **Max videos per hour**: a longer pause after each video, e.g. 20 per hour means about 3 minutes between
+    videos. It lengthens throttle protection's pauses (normally 14–28 s), so throttle protection must be on.
 - **Run now, Dry run, or Download selected**, with a live log and a **Current batch** panel: which video is
   downloading (stage, MB downloaded, speed, progress bar), which are done, and which are up next. The log only
   follows new output while it's scrolled to the bottom, so you can scroll up and read.
@@ -167,7 +173,7 @@ isn't writable (e.g. under `C:\Program Files`), the app falls back to `%APPDATA%
 Settings from older versions stored in `%APPDATA%` are copied into `data` automatically on first start.
 
 Before every run the app regenerates:
-- `config.yaml`: working directory, ffmpeg paths, log settings, and a `gui_base` preset (library folder, cookies, max downloads, throttle).
+- `config.yaml`: working directory, ffmpeg paths, log settings, and a `gui_base` preset (library folder, cookies, max downloads, speed limit, throttle and its pause per video).
 - `subscriptions.yaml`: one preset group per channel, for example
   ```yaml
   "Jellyfin TV Show by Date | season_by_year__episode_by_month_day | Max 1080p | Only Recent Archive | gui_base":
@@ -199,7 +205,8 @@ The scheduled task is named **"Red Rip daily download"**. It runs `Red-Rip.exe -
   in post-processing. That's disk speed, not the network: keep the working folder on a fast drive (SSD).
 - *Everything* mode works through a big channel batch by batch in a single run, which can take many hours. A scheduled run picks up where the last one stopped.
 - The warning "No supported JavaScript runtime could be found" means deno is missing. Click **Download / update ytdl-sub, deno and ffmpeg** in Settings.
-- Keep throttle protection on. Very fast downloading is the easiest way to get rate-limited.
+- Keep throttle protection on. Very fast downloading is the easiest way to get rate-limited. If YouTube still
+  rate-limits you, set **Max videos per hour** (start around 20–30) and/or a **Download speed limit**.
 
 ## Making a release
 

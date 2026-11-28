@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -90,9 +91,14 @@ def kill_tree(pid: int) -> None:
             pass
 
 
-def _descendants(pid: int) -> list[int]:
-    """All child processes of pid (via /proc), deepest first."""
+def _parent_map() -> dict[int, list[int]]:
+    """{parent pid: [child pids]} for every process on the system."""
     children: dict[int, list[int]] = {}
+    if sys.platform == "win32":
+        for pid, ppid in _win_processes():
+            if pid != ppid:  # the idle process is its own parent
+                children.setdefault(ppid, []).append(pid)
+        return children
     for d in Path("/proc").iterdir():
         if not d.name.isdigit():
             continue
@@ -102,14 +108,100 @@ def _descendants(pid: int) -> list[int]:
         except (OSError, ValueError, IndexError):
             continue
         children.setdefault(ppid, []).append(int(d.name))
+    return children
+
+
+def _descendants(pid: int) -> list[int]:
+    """All child processes of pid, deepest first."""
+    children = _parent_map()
     out: list[int] = []
+    seen = {pid}
 
     def walk(p: int) -> None:
         for c in children.get(p, []):
+            if c in seen:  # Windows reuses pids: a stale parent id can form a loop
+                continue
+            seen.add(c)
             walk(c)
             out.append(c)
     walk(pid)
     return out
+
+
+def _win_processes() -> list[tuple[int, int]]:
+    """(pid, parent pid) of every process, via the Toolhelp snapshot API."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return []
+    out = []
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out.append((entry.th32ProcessID, entry.th32ParentProcessID))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def _win_set_suspended(pid: int, suspend: bool) -> None:
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
+    fn.argtypes = [wintypes.HANDLE]
+    handle = k32.OpenProcess(0x0800, False, pid)  # PROCESS_SUSPEND_RESUME
+    if handle:
+        try:
+            fn(handle)
+        finally:
+            k32.CloseHandle(handle)
+
+
+def suspend_tree(pid: int) -> None:
+    """Pause a running ytdl-sub / yt-dlp (and the ffmpeg it started) where it is.
+    The download continues from the same point on resume_tree()."""
+    for p in [pid, *reversed(_descendants(pid))]:  # parents first: nothing new gets started
+        try:
+            if sys.platform == "win32":
+                _win_set_suspended(p, True)
+            else:
+                os.kill(p, signal.SIGSTOP)
+        except OSError:
+            pass
+
+
+def resume_tree(pid: int) -> None:
+    for p in [*_descendants(pid), pid]:  # children first, so a parent never sees them stopped
+        try:
+            if sys.platform == "win32":
+                _win_set_suspended(p, False)
+            else:
+                os.kill(p, signal.SIGCONT)
+        except OSError:
+            pass
 
 
 def build_command(state: AppState, dry_run: bool = False, match: list[str] | None = None) -> list[str]:

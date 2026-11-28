@@ -12,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QDialogButtonBox, QFileDialog, QFormLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QListWidget, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
     QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
@@ -557,6 +557,13 @@ class MainWindow(QMainWindow):
 
         self.run_btn = QPushButton("▶  Run now")
         self.dry_btn = QPushButton("Dry run (preview, no downloads)")
+        self.pause_btn = QPushButton("❚❚  Pause")
+        self.pause_btn.setToolTip("Pause the download where it is; Resume continues from the same point.\n"
+                                  "Pausing for many hours can make YouTube drop the connection;\n"
+                                  "yt-dlp then retries that video.")
+        self.pause_btn.setEnabled(False)
+        self.pause_btn.clicked.connect(self._toggle_pause)
+        self._paused = False
         self.stop_btn = QPushButton("■  Stop")
         self.stop_btn.setEnabled(False)
         self.run_btn.clicked.connect(lambda: self._start_run(dry_run=False))
@@ -572,7 +579,7 @@ class MainWindow(QMainWindow):
         last_btn = QPushButton("View last scheduled log")
         last_btn.clicked.connect(self._view_last_scheduled_log)
         btns = QHBoxLayout()
-        for b in (self.run_btn, self.dry_btn, self.stop_btn, self.stop_after_btn):
+        for b in (self.run_btn, self.dry_btn, self.pause_btn, self.stop_btn, self.stop_after_btn):
             btns.addWidget(b)
         btns.addStretch(1)
         btns.addWidget(last_btn)
@@ -772,6 +779,8 @@ class MainWindow(QMainWindow):
         self._log_write(f"\n=== ytdl-sub finished with exit code {code} ===\n")
         self.proc.deleteLater()
         self.proc = None
+        self._set_paused(False)
+        self.pause_btn.setEnabled(False)  # between batches / waiting out a block: nothing to pause
 
         if self._stop_after_pending:
             # The batch ended on its own while we were waiting for the current video: done.
@@ -874,7 +883,9 @@ class MainWindow(QMainWindow):
 
         # Download progress from the files growing in the working folder
         detail, fraction = "", None
-        if running and t.current and t.stage.startswith("downloading"):
+        if running and self._paused:
+            self._last_bytes = None
+        elif running and t.current and t.stage.startswith("downloading"):
             if t.current not in self._size_cache or self._size_cache[t.current] is None:
                 self._size_cache[t.current] = runner.find_info_json(self._working_dir(), t.current)
             info = self._size_cache[t.current]
@@ -895,7 +906,8 @@ class MainWindow(QMainWindow):
         current = f"▶ {t.current} — " if t.current else ""
         if getattr(self, "_stop_after_pending", False) and self.proc is not None:
             current = current.replace(" — ", " — stopping after this video · ", 1) if current else ""
-        self.p_stage.setText(f"{current}{t.stage}{detail}" if (t.stage or current) else "")
+        stage = f"paused · {t.stage}" if running and self._paused else t.stage
+        self.p_stage.setText(f"{current}{stage}{detail}" if (stage or current) else "")
         self.p_bar.setVisible(fraction is not None)
         if fraction is not None:
             self.p_bar.setValue(int(fraction * 1000))
@@ -917,8 +929,29 @@ class MainWindow(QMainWindow):
         self.dry_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.stop_after_btn.setEnabled(running)
+        self.pause_btn.setEnabled(running and self.proc is not None)
         if not running:
             self.stop_after_btn.setText("■  Stop after current video")
+            self._set_paused(False)
+
+    def _set_paused(self, paused: bool):
+        self._paused = paused
+        self.pause_btn.setText("▶  Resume" if paused else "❚❚  Pause")
+
+    def _toggle_pause(self):
+        if self.proc is None:
+            return
+        pid = self.proc.processId()
+        if self._paused:
+            runner.resume_tree(pid)
+            self._set_paused(False)
+            self._log_write("=== Resumed\n")
+        else:
+            runner.suspend_tree(pid)
+            self._set_paused(True)
+            self._log_write("\n=== Paused (click Resume to continue)\n")
+        self._last_bytes = None  # no speed reading across the pause
+        self._render_progress()
 
     def _stop_after_current(self):
         t = self.progress
@@ -927,6 +960,8 @@ class MainWindow(QMainWindow):
             # out a YouTube block): stopping now loses nothing.
             self._stop_run()
             return
+        if self._paused:
+            self._toggle_pause()
         self._stop_after_mark = t.safe_points
         self._stop_after_pending = True
         self.stop_after_btn.setEnabled(False)
@@ -1205,6 +1240,24 @@ class MainWindow(QMainWindow):
             "Consider a secondary Google account: YouTube can restrict accounts used for bulk downloading.")
         df.addRow("Cookies from browser:", self.f_cookie_browser)
         df.addRow("", self.f_throttle)
+        self.f_rate = QDoubleSpinBox()
+        self.f_rate.setRange(0, 1000)
+        self.f_rate.setDecimals(1)
+        self.f_rate.setSingleStep(0.5)
+        self.f_rate.setSuffix(" MB/s")
+        self.f_rate.setSpecialValueText("unlimited")
+        self.f_rate.setToolTip("Maximum download speed, for channels and Quick download.\n"
+                               "Slower, steadier downloads look less like bulk downloading to YouTube.")
+        df.addRow("Download speed limit:", self.f_rate)
+        self.f_vph = QSpinBox()
+        self.f_vph.setRange(0, 600)
+        self.f_vph.setSuffix(" videos per hour")
+        self.f_vph.setSpecialValueText("no limit (ytdl-sub's 14–28 s pauses)")
+        self.f_vph.setToolTip("Waits longer after each video so no more than this many are downloaded\n"
+                              "per hour, e.g. 20 = about a 3 minute pause after each video.\n"
+                              "Uses throttle protection's pauses, so it needs that option on.")
+        df.addRow("Max videos per hour:", self.f_vph)
+        self.f_throttle.toggled.connect(self.f_vph.setEnabled)
         df.addRow("", self.f_autoupdate)
         self.f_infojson = QCheckBox("Keep a .info.json file next to each video (raw YouTube metadata; not used by Jellyfin)")
         df.addRow("", self.f_infojson)
@@ -1312,6 +1365,9 @@ class MainWindow(QMainWindow):
         self.f_cookies.setText(s.cookies_file)
         self.f_cookie_browser.setCurrentIndex(max(0, self.f_cookie_browser.findData(s.cookies_browser)))
         self.f_throttle.setChecked(s.throttle_protection)
+        self.f_rate.setValue(s.rate_limit_mbps)
+        self.f_vph.setValue(s.videos_per_hour)
+        self.f_vph.setEnabled(s.throttle_protection)
         self.f_autoupdate.setChecked(s.auto_update_ytdlsub)
         self.f_chapters.setChecked(s.embed_chapters)
         self.f_infojson.setChecked(s.keep_info_json)
@@ -1339,6 +1395,8 @@ class MainWindow(QMainWindow):
         s.cookies_file = self.f_cookies.text().strip()
         s.cookies_browser = self.f_cookie_browser.currentData() or ""
         s.throttle_protection = self.f_throttle.isChecked()
+        s.rate_limit_mbps = self.f_rate.value()
+        s.videos_per_hour = self.f_vph.value()
         s.auto_update_ytdlsub = self.f_autoupdate.isChecked()
         s.embed_chapters = self.f_chapters.isChecked()
         s.keep_info_json = self.f_infojson.isChecked()

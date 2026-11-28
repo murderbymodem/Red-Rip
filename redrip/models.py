@@ -216,6 +216,9 @@ class Settings:
     cookies_file: str = ""
     cookies_browser: str = ""    # read YouTube cookies straight from this browser (see COOKIE_BROWSERS)
     throttle_protection: bool = True
+    # Download more slowly but steadily, so YouTube rate-limits less often
+    rate_limit_mbps: float = 0.0  # max download speed in MB/s; 0 = unlimited
+    videos_per_hour: int = 0      # at most this many videos per hour (longer pauses); 0 = ytdl-sub's pauses
     max_downloads_per_run: int = 0  # 0 = unlimited
     auto_update_ytdlsub: bool = True  # YouTube changes often; stale yt-dlp breaks downloads
     embed_chapters: bool = True  # chapter markers; costs one extra rewrite of videos that have chapters
