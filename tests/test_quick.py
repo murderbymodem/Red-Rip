@@ -48,6 +48,30 @@ def test_progress_parsing():
     assert e.error == "[youtube] abc: Video unavailable"
 
 
+def test_progress_follows_each_video_of_a_channel():
+    p = quick.QuickProgress()
+    p.feed("[download] Downloading playlist: Some Channel - Videos\n"
+           "[download] Downloading item 1 of 3\n"
+           "[download] Destination: D:\\DL\\Newest [a1].f399.mp4\n"
+           "[download]  50.0% of 10.00MiB\n"
+           "QUICKDONE:D:\\DL\\Newest [a1].mp4\n")
+    assert p.label == "Some Channel - Videos — video 1 of 3: Newest [a1]"
+    p.feed("[download] Downloading item 2 of 3\n")
+    assert (p.label, p.stage, p.percent) == ("Some Channel - Videos — video 2 of 3", "starting", None)
+    p.feed("[download] Destination: D:\\DL\\Older [b2].f399.mp4\n"
+           "[download]  12.0% of 20.00MiB\n")
+    assert (p.name, p.stage, p.percent) == ("Older [b2]", "downloading", 12.0)
+    p.feed("QUICKDONE:D:\\DL\\Older [b2].mp4\n"
+           "[download] Downloading item 3 of 3\n"
+           "[download] D:\\DL\\Oldest [c3].mp4 has already been downloaded\n")
+    assert p.label.endswith("video 3 of 3: Oldest [c3]")
+    assert p.files == ["D:\\DL\\Newest [a1].mp4", "D:\\DL\\Older [b2].mp4"]
+    # no "Downloading item" lines: a new destination after a finished video still starts a new one
+    q = quick.QuickProgress()
+    q.feed("[download] Destination: A [1].mp4\nQUICKDONE:A [1].mp4\n[download] Destination: B [2].mp4\n")
+    assert (q.name, q.stage, q.label) == ("B [2]", "downloading", "B [2]")
+
+
 def test_safe_points_for_stop_after_current():
     t = runner.ProgressTracker()
     t.feed("[ytdl-sub] Beginning subscription download for X\n"

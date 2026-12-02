@@ -54,20 +54,43 @@ _PCT_RE = re.compile(
     r"^\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+\s*[KMGT]?i?B)"
     r"(?:\s+at\s+([\d.]+\s*[KMGT]?i?B/s))?(?:\s+ETA\s+(\S+))?")
 _TITLE_RE = re.compile(r"^\[download\] Destination: (.+)$")
+_ITEM_RE = re.compile(r"^\[download\] Downloading (?:item|video) (\d+) of (\d+)")  # playlist / channel
+_PLAYLIST_RE = re.compile(r"^\[download\] Downloading playlist: (.+)$")
+_ALREADY_RE = re.compile(r"^\[download\] (.+) has already been downloaded$")
+
+
+def _base_name(path: str) -> str:
+    base = re.split(r"[\\/]", path)[-1].rsplit(".", 1)[0]  # either path separator
+    return re.sub(r"\.f\d+$", "", base)  # drop the ".f400" format part
 
 
 class QuickProgress:
-    """Reads yt-dlp's output for one quick download."""
+    """Reads yt-dlp's output for one quick download (a single video, or a whole playlist/channel)."""
 
     def __init__(self):
+        self.file: str | None = None   # final path of the latest finished video
+        self.files: list[str] = []      # every finished video, in order
+        self.error: str | None = None
+        self.playlist = ""              # playlist/channel title, when the URL is one
+        self.index = 0                  # "video <index> of <total>" within a playlist
+        self.total = 0
+        self._partial = ""
+        self._reset_video()
+
+    def _reset_video(self) -> None:
         self.percent: float | None = None
         self.detail = ""
         self.stage = "starting"
-        self.file: str | None = None   # final path, once finished
-        self.error: str | None = None
-        self.name = ""                  # "Title [id]", from the first destination file
+        self.name = ""                  # "Title [id]" of the video being downloaded now
         self._streams = 0
-        self._partial = ""
+
+    @property
+    def label(self) -> str:
+        """What is downloading now, e.g. "Channel — video 3 of 50: Title [id]"."""
+        if not self.total:
+            return self.name
+        head = f"{self.playlist} — " if self.playlist else ""
+        return f"{head}video {self.index} of {self.total}" + (f": {self.name}" if self.name else "")
 
     def feed(self, text: str) -> None:
         self._partial += text.replace("\r", "\n")
@@ -78,11 +101,21 @@ class QuickProgress:
     def _line(self, line: str) -> None:
         if line.startswith(DONE_MARK):
             self.file = line[len(DONE_MARK):]
+            self.files.append(self.file)
             self.stage, self.percent = "done", 100.0
+        elif m := _PLAYLIST_RE.match(line):
+            self.playlist = m.group(1).strip()
+        elif m := _ITEM_RE.match(line):
+            self.index, self.total = int(m.group(1)), int(m.group(2))
+            self._reset_video()
+        elif m := _ALREADY_RE.match(line):
+            self.name = _base_name(m.group(1))
+            self.stage, self.percent, self.detail = "already downloaded", None, ""
         elif m := _TITLE_RE.match(line):
+            if self.stage == "done":  # next video, with no "Downloading item" line before it
+                self._reset_video()
             if not self.name:
-                base = re.split(r"[\\/]", m.group(1))[-1].rsplit(".", 1)[0]  # either path separator
-                self.name = re.sub(r"\.f\d+$", "", base)  # drop the ".f400" format part
+                self.name = _base_name(m.group(1))
             self._streams += 1
             self.stage = "downloading" if self._streams == 1 else "downloading (part 2: audio)"
             self.percent = 0.0
