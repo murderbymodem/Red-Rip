@@ -222,10 +222,6 @@ class Settings:
     max_downloads_per_run: int = 0  # 0 = unlimited
     auto_update_ytdlsub: bool = True  # YouTube changes often; stale yt-dlp breaks downloads
     embed_chapters: bool = True  # chapter markers; costs one extra rewrite of videos that have chapters
-    # Add chapters the uploader put on YouTube after the video was downloaded (metadata
-    # lookup + local rewrite of the file; nothing is downloaded again).
-    chapter_check: bool = True
-    chapter_check_days: int = 7
     keep_info_json: bool = False  # <video>.info.json next to each video (raw YouTube metadata)
     # When YouTube blocks/rate-limits ("confirm you're not a bot", HTTP 429), stop instead of
     # skipping ahead to older videos, wait, then resume where it stopped.
