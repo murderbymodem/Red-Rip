@@ -118,8 +118,11 @@ def test_chapter_check_adds_chapters_without_redownloading(tmp_path, monkeypatch
 
     # Has chapters now: not asked about again
     calls.unlink()
+    log.clear()
     res = chapters.ChapterCheck(st, log.append).run()
-    assert res.checked == 0 and not calls.exists()
+    assert res.checked == 0 and res.had_chapters == 1 and not calls.exists()
+    assert "new1.mp4: already has 2 chapters" in "".join(log)
+    assert "1 already had chapters" in "".join(log)
 
 
 @needs_ffmpeg
@@ -137,7 +140,10 @@ def test_chapter_check_remembers_videos_without_chapters(tmp_path, monkeypatch):
     before = video.read_bytes()
     assert chapters.ChapterCheck(st, lambda _t: None).run().checked == 1
     assert video.read_bytes() == before  # untouched
-    assert chapters.ChapterCheck(st, lambda _t: None).run().checked == 0  # asked recently
+    log = []
+    res = chapters.ChapterCheck(st, log.append).run()
+    assert (res.checked, res.recent) == (0, 1)  # asked recently
+    assert "1 checked recently" in "".join(log)
     assert chapters.ChapterCheck(st, lambda _t: None, force=True).run().checked == 1
 
 

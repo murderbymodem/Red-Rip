@@ -52,6 +52,8 @@ class Candidate:
 @dataclass
 class Result:
     checked: int = 0                  # videos looked up on YouTube
+    had_chapters: int = 0             # files that already have chapters (nothing to do)
+    recent: int = 0                   # looked up less than RECHECK_AFTER ago, skipped
     added: list[str] = field(default_factory=list)  # file names that got chapters
     failed: int = 0
     blocked: bool = False
@@ -331,9 +333,15 @@ class ChapterCheck:
                     res.failed += 1
                     continue
                 if n:
-                    continue  # already has chapters
+                    res.had_chapters += 1
+                    self.log(f"  · {c.video.name}: already has {n} chapters\n")
+                    continue
                 last = history.get(c.video_id, {}).get("checked")
                 if not self.force and last and now - dt.datetime.fromisoformat(last) < RECHECK_AFTER:
+                    res.recent += 1
+                    ago = (now - dt.datetime.fromisoformat(last)).total_seconds() / 3600
+                    self.log(f"  · {c.video.name}: no chapters on YouTube {ago:.0f} h ago; "
+                             "checked again on a later run\n")
                     continue
                 if lookups >= MAX_LOOKUPS_PER_RUN:
                     self.log(f"  Stopping after {MAX_LOOKUPS_PER_RUN} YouTube lookups; the rest are "
@@ -366,6 +374,7 @@ class ChapterCheck:
                 history[c.video_id] = {"checked": now.isoformat(timespec="seconds"), "chapters": 0}
                 chapters = info.get("chapters") or []
                 if not chapters:
+                    self.log(f"  · {c.video.name}: no chapters on YouTube yet\n")
                     continue
                 description = (info.get("description") or "").strip()
                 new_tags = {}
@@ -406,6 +415,10 @@ class ChapterCheck:
             self.log("  Chapter check stopped.\n")
         summary = (f"=== Chapter check: {len(res.added)} video{'s' if len(res.added) != 1 else ''} "
                    f"updated, {res.checked} looked up on YouTube")
+        if res.had_chapters:
+            summary += f", {res.had_chapters} already had chapters"
+        if res.recent:
+            summary += f", {res.recent} checked recently"
         if res.failed:
             summary += f", {res.failed} failed"
         self.log(summary + "\n")
