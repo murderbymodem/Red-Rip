@@ -55,6 +55,11 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   written for the show's genre and rating. This mode always uses numbered file names: Jellyfin re-reads the file
   name after the embedded tags, and a date-named file would lose its episode number. In Jellyfin, enable **Prefer embedded episode information over filenames**
   and **Prefer embedded titles over filenames** for the library.
+- **File type MP4 or MKV** (per channel): MKV is for very long videos such as stream VODs. With newer ffmpeg
+  builds, MP4 stores chapter times in units of 1/240000 s as 32-bit numbers, so a chapter longer than about
+  2.5 hours wraps around and the whole chapter list comes out wrong (chapters at 0:00, missing or repeated).
+  MKV stores chapter times as 64-bit nanoseconds. File names, embedded-only metadata and Jellyfin's reading of the
+  title, description, air date and genre are the same in both. The change applies to videos downloaded from then on.
 - **Air date from the title**: for channels that re-upload streams or broadcasts, a channel can take its date from
   the video title (`November 15th 2026`, `Nov 15, 2026`, `15th of November 2026`, `2026-11-15`) instead of the
   YouTube upload date. The date drives the season, episode and the Jellyfin "aired" date. Titles without a date

@@ -24,7 +24,7 @@ from . import __version__, archive, configgen, oscompat, quick, runner, schedule
 from .runlock import RunLock
 from .oscompat import EXE, IS_LINUX, IS_WINDOWS
 from .models import (
-    ARCHIVE_ORDERS, COOKIE_BROWSERS, DATE_SOURCES, FILE_NAMINGS, METADATA_MODES, CONTENT_RATINGS, MODE_RECENT, MODES, QUALITY_PRESETS, SEASON_ORDERINGS, AppState,
+    ARCHIVE_ORDERS, CONTAINERS, COOKIE_BROWSERS, DATE_SOURCES, FILE_NAMINGS, METADATA_MODES, CONTENT_RATINGS, MODE_RECENT, MODES, QUALITY_PRESETS, SEASON_ORDERINGS, AppState,
     Subscription, app_dir, logs_dir,
 )
 
@@ -303,11 +303,19 @@ class SubscriptionDialog(QDialog):
         for q in QUALITY_PRESETS:
             self.quality.addItem(q, q)
         self.quality.setCurrentIndex(max(0, self.quality.findData(sub.quality)))
+        self.container = QComboBox()
+        for key, label in CONTAINERS.items():
+            self.container.addItem(label, key)
+        self.container.setCurrentIndex(max(0, self.container.findData(sub.container)))
+        self.container.setToolTip(
+            "MKV keeps chapters correct in very long videos (streams of several hours), where MP4's\n"
+            "chapter times can overflow. Jellyfin reads the same titles, descriptions, dates and\n"
+            "chapters from both. Changing this affects videos downloaded from now on.")
         self.enabled = QCheckBox("Enabled")
         self.enabled.setChecked(sub.enabled)
 
         for combo in (self.mode, self.order, self.date_source, self.naming, self.metadata, self.season,
-                      self.quality):
+                      self.quality, self.container):
             shrinkable(combo)
         self.urls.setMinimumWidth(200)
 
@@ -328,6 +336,7 @@ class SubscriptionDialog(QDialog):
         form.addRow("File names:", self.naming)
         form.addRow("Episode metadata:", self.metadata)
         form.addRow("Video quality:", self.quality)
+        form.addRow("File type:", self.container)
         form.addRow("", self.enabled)
 
         self.hint = QLabel()
@@ -418,6 +427,7 @@ class SubscriptionDialog(QDialog):
             same_day_suffix=self.suffix.isChecked(),
             quality=self.quality.currentData(),
             videos_only=self.videos_only.isChecked(),
+            container=self.container.currentData(),
         )
 
 

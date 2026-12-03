@@ -65,6 +65,11 @@ FILE_NAMINGS = {
 # like "... November 15th 2026 WEEKLY STREAM" into season 20 / episode 26, and a season
 # parsed from the file name overrides both the Season folder and embedded tags.
 
+CONTAINERS = {
+    "mp4": "MP4",
+    "mkv": "MKV (needed for long streams: MP4 can corrupt chapters longer than ~2.5 hours)",
+}
+
 SEASON_ORDERINGS = {
     "year": "Season = year, episode = month+day  (S2024E0317)",
     "year_month": "Season = year+month, episode = day  (S202403E17)",
@@ -185,6 +190,7 @@ class Subscription:
     file_naming: str = "numbered"  # see FILE_NAMINGS
     metadata_mode: str = "nfo"     # see METADATA_MODES
     same_day_suffix: bool = True   # episode 111501 (unique per day) vs 1115
+    container: str = "mp4"         # see CONTAINERS
 
     @classmethod
     def from_dict(cls, d: dict) -> "Subscription":
@@ -192,6 +198,8 @@ class Subscription:
         sub = cls(**known)
         if sub.file_naming not in FILE_NAMINGS:  # e.g. the removed "title" option
             sub.file_naming = "date_title"
+        if sub.container not in CONTAINERS:
+            sub.container = "mp4"
         return sub
 
     def effective_file_naming(self) -> str:

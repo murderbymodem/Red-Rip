@@ -122,6 +122,13 @@ def build_config(state: AppState) -> dict:
         # those as one byte (0-255), so 202202 / 1401 would be written as 218 / 121.
         # The season comes from the "Season N" folder. tvshow.nfo (one per show) is kept.
         "gui_embedded_metadata": {"nfo_tags": {"enable": False}},
+        # Merge video + audio into .mkv instead of the quality presets' .mp4. With newer
+        # ffmpeg builds, MP4 stores chapter times as 32-bit counts of 1/240000 s, so a
+        # chapter longer than ~2.5 hours (long streams) wraps around and the chapter list
+        # is corrupted. Matroska stores 64-bit nanoseconds. Tags (title, synopsis, date,
+        # genre, show, episode_id) are written as Matroska tags, which Jellyfin reads the
+        # same way (its tag lookup is case-insensitive and not limited to MP4).
+        "gui_mkv": {"ytdl_options": {"merge_output_format": "mkv"}},
         NFO_ONLY_PRESET: {
             "preset": ["_base", "_episode_base", "_episode_nfo_tags", "_tv_show_by_date"],
             "overrides": {
@@ -153,6 +160,8 @@ def group_key(sub: Subscription, default_quality: str) -> str:
             parts.append("gui_newest_first")
     if sub.metadata_mode == "embedded":
         parts.append("gui_embedded_metadata")
+    if sub.container == "mkv":
+        parts.append("gui_mkv")  # last: overrides the quality preset's merge_output_format
     return " | ".join(parts)
 
 

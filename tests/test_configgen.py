@@ -177,6 +177,17 @@ def test_embedded_metadata_mode():
 
 
 
+def test_mkv_file_type():
+    gk = configgen.group_key
+    assert "gui_mkv" not in gk(Subscription("A", ["u"]), "Max 1080p")
+    key = gk(Subscription("A", ["u"], metadata_mode="embedded", container="mkv"), "Max 2160p")
+    assert key.endswith("gui_embedded_metadata | gui_mkv")  # after the quality preset's mp4
+    st = AppState()
+    st.settings.library_dir = "x"
+    assert configgen.build_config(st)["presets"]["gui_mkv"] == {"ytdl_options": {"merge_output_format": "mkv"}}
+    assert Subscription.from_dict({"name": "A", "urls": ["u"], "container": "avi"}).container == "mp4"
+
+
 def test_metadata_modes_and_chapters():
     gk = configgen.group_key
     assert gk(Subscription("A", ["u"]), "Max 1080p").startswith(configgen.NFO_ONLY_PRESET + " |")
