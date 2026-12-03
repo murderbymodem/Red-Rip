@@ -44,13 +44,14 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   `Season` folders: Jellyfin's code describes episodes nested in their own subfolders as "not officially supported".
 - **Chapter markers** (Settings): embedding chapters is yt-dlp's `Adding metadata to "…"` step, another full rewrite
   of each video that has chapters. Switch it off to save time if you don't use chapters in Jellyfin.
-- **Chapters added later**: many uploaders (VOD channels especially) add the chapter list hours after uploading,
-  after a scheduled run already downloaded the video. After each run, Red Rip looks at the videos from the last
-  7 days (Settings) whose file has no chapters and asks YouTube for that video's details only
-  (`yt-dlp --skip-download`, a few KB). If YouTube has chapters now, ffmpeg adds them to the file you already have
-  without re-encoding, and the `.nfo` description is updated. Nothing is downloaded again. Each video is asked
-  about at most once a day, with short pauses between videos. **Check for new chapters** on the Run & Schedule tab
-  runs it on demand.
+- **Chapters added or fixed later**: many uploaders (VOD channels especially) add or correct the chapter list
+  hours after uploading, and YouTube can take a while to show it. A video downloaded before that has no chapters,
+  or early ones. After each run, Red Rip asks YouTube for the details of each video from the last 7 days
+  (Settings; `yt-dlp --skip-download`, a few KB, at most once a day per video, with short pauses between videos)
+  and compares its chapters with the file's. If they differ, ffmpeg writes YouTube's chapters into the file you
+  already have without re-encoding, and the `.nfo` description is updated. Nothing is downloaded again. Chapters
+  in a file are never removed because YouTube shows none. **Check for new chapters** on the Run & Schedule tab
+  runs it on demand, and the log lists what it found for each video.
 - **One run at a time**: a manual run and the scheduled task never download at the same time. Two ytdl-sub runs
   in the same working folder overwrite each other's files, and videos end up without thumbnails or chapters
   (ytdl-sub can't lock its working folder on Windows). If the scheduled run starts while you're running from the

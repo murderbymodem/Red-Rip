@@ -1,10 +1,11 @@
-"""Add chapters that the uploader put on YouTube after the video was downloaded.
+"""Keep chapters in step with YouTube for recently downloaded videos.
 
-VOD channels often upload first and add the chapter list (timestamps in the description)
-hours later, after a scheduled run already downloaded the video. This finds recent
-videos in the library whose file has no chapters and asks YouTube for the video's
-metadata only (yt-dlp --skip-download, a few KB). If YouTube has chapters now, ffmpeg
-writes them into the existing file without re-encoding (-c copy: the file is rewritten on
+Uploaders (VOD channels especially) often add or fix the chapter list hours after
+uploading, after a scheduled run already downloaded the video, so the file has no
+chapters or early ones. For videos from the last few days, this asks YouTube for the
+video's metadata only (yt-dlp --skip-download, a few KB, at most once a day per video)
+and compares its chapters with the file's. If they differ, ffmpeg writes YouTube's
+chapters into the existing file without re-encoding (-c copy: the file is rewritten on
 disk, nothing is downloaded again). The .nfo description, and an embedded description,
 are updated to match.
 """
@@ -52,9 +53,9 @@ class Candidate:
 @dataclass
 class Result:
     checked: int = 0                  # videos looked up on YouTube
-    had_chapters: int = 0             # files that already have chapters (nothing to do)
+    matched: int = 0                  # file's chapters already the same as YouTube's
     recent: int = 0                   # looked up less than RECHECK_AFTER ago, skipped
-    added: list[str] = field(default_factory=list)  # file names that got chapters
+    added: list[str] = field(default_factory=list)  # file names whose chapters were added or replaced
     failed: int = 0
     blocked: bool = False
     stopped: bool = False
@@ -122,14 +123,20 @@ def _run(cmd: list[str], timeout: float, on_proc: Callable | None = None) -> sub
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def parse_ffmetadata(text: str) -> tuple[dict[str, str], int]:
-    """(global tags, number of chapters) from ffmpeg's ffmetadata output."""
+def _unescape(value: str) -> str:
+    return re.sub(r"\\(.)", r"\1", value, flags=re.DOTALL)
+
+
+def parse_ffmetadata(text: str) -> tuple[dict[str, str], list[dict]]:
+    """(global tags, chapters) from ffmpeg's ffmetadata output. Each chapter is
+    {"start": seconds, "title": str}."""
     tags: dict[str, str] = {}
-    chapters = 0
+    chapters: list[dict] = []
+    raw: list[dict] = []  # per chapter: its key=value lines
     section = ""
     key = None
     for line in text.splitlines():
-        if key is not None:  # continuation of a value that ended in a backslash
+        if key is not None:  # continuation of a global value that ended in a backslash
             tags[key] += "\n" + line
             if not line.endswith("\\") or line.endswith("\\\\"):
                 key = None
@@ -140,26 +147,51 @@ def parse_ffmetadata(text: str) -> tuple[dict[str, str], int]:
             continue
         if line.startswith("["):
             section = line.strip()
-            chapters += section == "[CHAPTER]"
+            if section == "[CHAPTER]":
+                raw.append({})
             continue
-        if section or "=" not in line:
+        if "=" not in line:
             continue
         k, v = line.split("=", 1)
         k = k.lower()
+        if section == "[CHAPTER]":
+            raw[-1][k] = v
+            continue
+        if section:
+            continue
         if v.endswith("\\") and not v.endswith("\\\\"):
             tags[k], key = v[:-1], k
         else:
             tags[k] = v
     for k, v in tags.items():
-        tags[k] = re.sub(r"\\(.)", r"\1", v)
+        tags[k] = _unescape(v)
+    for ch in raw:
+        try:
+            num, den = (int(x) for x in ch.get("timebase", "1/1000").split("/"))
+            start = int(ch.get("start", "0")) * num / den
+        except (ValueError, ZeroDivisionError):
+            start = 0.0
+        chapters.append({"start": start, "title": _unescape(ch.get("title", ""))})
     return tags, chapters
 
 
-def file_metadata(ffmpeg: str, video: Path) -> tuple[dict[str, str], int]:
+def file_metadata(ffmpeg: str, video: Path) -> tuple[dict[str, str], list[dict]]:
     r = _run([ffmpeg, "-v", "error", "-i", str(video), "-f", "ffmetadata", "-"], timeout=120)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or b"").decode("utf-8", "replace").strip()[-300:] or "ffmpeg failed")
     return parse_ffmetadata(r.stdout.decode("utf-8", "replace"))
+
+
+def same_chapters(in_file: list[dict], on_youtube: list[dict]) -> bool:
+    """Same number of chapters, same titles, starts within a second of each other."""
+    if len(in_file) != len(on_youtube):
+        return False
+    for f, y in zip(in_file, on_youtube):
+        if abs(f["start"] - float(y.get("start_time") or 0)) > 1.0:
+            return False
+        if f["title"].strip() != str(y.get("title") or "").strip():
+            return False
+    return True
 
 
 # ------------------------------------------------------------------ asking YouTube
@@ -327,21 +359,21 @@ class ChapterCheck:
                     break
                 self.status(f"{c.channel}: {c.video.stem}")
                 try:
-                    tags, n = file_metadata(s.ffmpeg_path, c.video)
+                    tags, have = file_metadata(s.ffmpeg_path, c.video)
                 except Exception as exc:
                     self.log(f"  ? {c.video.name}: couldn't read the file ({exc})\n")
                     res.failed += 1
                     continue
-                if n:
-                    res.had_chapters += 1
-                    self.log(f"  · {c.video.name}: already has {n} chapters\n")
-                    continue
+                n = len(have)
+                # Chapters on YouTube can appear, or change, hours or days after the
+                # upload, so videos in the window are compared with YouTube once a day
+                # even when the file already has chapters.
                 last = history.get(c.video_id, {}).get("checked")
                 if not self.force and last and now - dt.datetime.fromisoformat(last) < RECHECK_AFTER:
                     res.recent += 1
                     ago = (now - dt.datetime.fromisoformat(last)).total_seconds() / 3600
-                    self.log(f"  · {c.video.name}: no chapters on YouTube {ago:.0f} h ago; "
-                             "checked again on a later run\n")
+                    self.log(f"  · {c.video.name}: {n} chapters in the file; compared with YouTube "
+                             f"{ago:.0f} h ago, again on a later run\n")
                     continue
                 if lookups >= MAX_LOOKUPS_PER_RUN:
                     self.log(f"  Stopping after {MAX_LOOKUPS_PER_RUN} YouTube lookups; the rest are "
@@ -374,7 +406,13 @@ class ChapterCheck:
                 history[c.video_id] = {"checked": now.isoformat(timespec="seconds"), "chapters": 0}
                 chapters = info.get("chapters") or []
                 if not chapters:
-                    self.log(f"  · {c.video.name}: no chapters on YouTube yet\n")
+                    note = " (left as they are)" if n else ""
+                    self.log(f"  · {c.video.name}: {n} chapters in the file{note}, none on YouTube yet\n")
+                    continue
+                if same_chapters(have, chapters):
+                    res.matched += 1
+                    history[c.video_id]["chapters"] = n
+                    self.log(f"  · {c.video.name}: {n} chapters, the same as on YouTube\n")
                     continue
                 description = (info.get("description") or "").strip()
                 new_tags = {}
@@ -382,7 +420,8 @@ class ChapterCheck:
                     for k in _DESC_TAGS:
                         if k in tags:
                             new_tags[k] = new_plot(tags[k], description)
-                self.status(f"{c.channel}: adding {len(chapters)} chapters to {c.video.stem}")
+                verb = "replacing" if n else "adding"
+                self.status(f"{c.channel}: {verb} chapters in {c.video.stem}")
                 try:
                     add_chapters(s.ffmpeg_path, c.video, chapters, info.get("duration"), new_tags,
                                  on_proc=self._set_proc)
@@ -405,7 +444,9 @@ class ChapterCheck:
                     except Exception as exc:
                         nfo_note = f" (couldn't update the .nfo: {exc})"
                 res.added.append(c.video.name)
-                self.log(f"  ✓ {c.video.name}: added {len(chapters)} chapters{nfo_note}\n")
+                what = (f"replaced its {n} chapters with YouTube's {len(chapters)}" if n
+                        else f"added {len(chapters)} chapters")
+                self.log(f"  ✓ {c.video.name}: {what}{nfo_note}\n")
         finally:
             try:
                 _save_history(history)
@@ -415,8 +456,8 @@ class ChapterCheck:
             self.log("  Chapter check stopped.\n")
         summary = (f"=== Chapter check: {len(res.added)} video{'s' if len(res.added) != 1 else ''} "
                    f"updated, {res.checked} looked up on YouTube")
-        if res.had_chapters:
-            summary += f", {res.had_chapters} already had chapters"
+        if res.matched:
+            summary += f", {res.matched} already matched"
         if res.recent:
             summary += f", {res.recent} checked recently"
         if res.failed:
