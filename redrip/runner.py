@@ -278,14 +278,6 @@ def run_headless() -> int:
                     state.save()
             except Exception as exc:  # update failure must not block the run
                 say(f"ytdl-sub auto-update failed (continuing with current version): {exc}")
-            if state.settings.chapter_check:  # the chapter check asks YouTube through yt-dlp
-                try:
-                    msg = tools.update_ytdlp_if_stale(state.settings)
-                    if msg:
-                        say(msg)
-                        state.save()
-                except Exception as exc:
-                    say(f"yt-dlp auto-update failed (continuing with current version): {exc}")
         if not state.settings.deno_path:
             try:
                 from . import tools
@@ -319,7 +311,7 @@ def run_headless() -> int:
 
 
 def _headless_downloads(state: AppState, say, log) -> int:
-    """The download batches, chapter check and Jellyfin refresh of a scheduled run."""
+    """The download batches and Jellyfin refresh of a scheduled run."""
     flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
     match: list[str] | None = None
     code = 0
@@ -366,13 +358,6 @@ def _headless_downloads(state: AppState, say, log) -> int:
         match = tracker.next_batch(state)
         if not match:
             break
-
-    if s.chapter_check and blocks_in_a_row == 0:  # not while YouTube is blocking us
-        from .chapters import ChapterCheck
-        try:
-            ChapterCheck(state, lambda t: (log.write(t), log.flush())).run()
-        except Exception as exc:
-            say(f"Chapter check failed: {exc}")
 
     if s.jellyfin_refresh and s.jellyfin_api_key:
         try:

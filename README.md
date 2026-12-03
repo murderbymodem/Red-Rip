@@ -44,14 +44,6 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   `Season` folders: Jellyfin's code describes episodes nested in their own subfolders as "not officially supported".
 - **Chapter markers** (Settings): embedding chapters is yt-dlp's `Adding metadata to "…"` step, another full rewrite
   of each video that has chapters. Switch it off to save time if you don't use chapters in Jellyfin.
-- **Chapters added or fixed later**: many uploaders (VOD channels especially) add or correct the chapter list
-  hours after uploading, and YouTube can take a while to show it. A video downloaded before that has no chapters,
-  or early ones. After each run, Red Rip asks YouTube for the details of each video from the last 7 days
-  (Settings; `yt-dlp --skip-download`, a few KB, at most once a day per video, with short pauses between videos)
-  and compares its chapters with the file's. If they differ, ffmpeg writes YouTube's chapters into the file you
-  already have without re-encoding, and the `.nfo` description is updated. Nothing is downloaded again. Chapters
-  in a file are never removed because YouTube shows none. **Check for new chapters** on the Run & Schedule tab
-  runs it on demand, and the log lists what it found for each video.
 - **One run at a time**: a manual run and the scheduled task never download at the same time. Two ytdl-sub runs
   in the same working folder overwrite each other's files, and videos end up without thumbnails or chapters
   (ytdl-sub can't lock its working folder on Windows). If the scheduled run starts while you're running from the
@@ -63,6 +55,11 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   written for the show's genre and rating. This mode always uses numbered file names: Jellyfin re-reads the file
   name after the embedded tags, and a date-named file would lose its episode number. In Jellyfin, enable **Prefer embedded episode information over filenames**
   and **Prefer embedded titles over filenames** for the library.
+- **File type MP4 or MKV** (per channel): MKV is for very long videos such as stream VODs. With newer ffmpeg
+  builds, MP4 stores chapter times in units of 1/240000 s as 32-bit numbers, so a chapter longer than about
+  2.5 hours wraps around and the whole chapter list comes out wrong (chapters at 0:00, missing or repeated).
+  MKV stores chapter times as 64-bit nanoseconds. File names, embedded-only metadata and Jellyfin's reading of the
+  title, description, air date and genre are the same in both. The change applies to videos downloaded from then on.
 - **Air date from the title**: for channels that re-upload streams or broadcasts, a channel can take its date from
   the video title (`November 15th 2026`, `Nov 15, 2026`, `15th of November 2026`, `2026-11-15`) instead of the
   YouTube upload date. The date drives the season, episode and the Jellyfin "aired" date. Titles without a date
@@ -180,7 +177,6 @@ data\
     bin\                ytdl-sub.exe, deno.exe, ffmpeg.exe, ffprobe.exe
     logs\               run logs, crash.log, ytdl-sub error logs
     run.lock            held while a run is downloading (one run at a time)
-    chapter-checks.json when each recent video was last checked for chapters on YouTube
     working\            temporary downloads (moved into your library when done)
 ```
 

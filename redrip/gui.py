@@ -20,11 +20,11 @@ from PySide6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
 )
 
-from . import __version__, archive, chapters, configgen, oscompat, quick, runner, scheduler, tools
+from . import __version__, archive, configgen, oscompat, quick, runner, scheduler, tools
 from .runlock import RunLock
 from .oscompat import EXE, IS_LINUX, IS_WINDOWS
 from .models import (
-    ARCHIVE_ORDERS, COOKIE_BROWSERS, DATE_SOURCES, FILE_NAMINGS, METADATA_MODES, CONTENT_RATINGS, MODE_RECENT, MODES, QUALITY_PRESETS, SEASON_ORDERINGS, AppState,
+    ARCHIVE_ORDERS, CONTAINERS, COOKIE_BROWSERS, DATE_SOURCES, FILE_NAMINGS, METADATA_MODES, CONTENT_RATINGS, MODE_RECENT, MODES, QUALITY_PRESETS, SEASON_ORDERINGS, AppState,
     Subscription, app_dir, logs_dir,
 )
 
@@ -303,11 +303,19 @@ class SubscriptionDialog(QDialog):
         for q in QUALITY_PRESETS:
             self.quality.addItem(q, q)
         self.quality.setCurrentIndex(max(0, self.quality.findData(sub.quality)))
+        self.container = QComboBox()
+        for key, label in CONTAINERS.items():
+            self.container.addItem(label, key)
+        self.container.setCurrentIndex(max(0, self.container.findData(sub.container)))
+        self.container.setToolTip(
+            "MKV keeps chapters correct in very long videos (streams of several hours), where MP4's\n"
+            "chapter times can overflow. Jellyfin reads the same titles, descriptions, dates and\n"
+            "chapters from both. Changing this affects videos downloaded from now on.")
         self.enabled = QCheckBox("Enabled")
         self.enabled.setChecked(sub.enabled)
 
         for combo in (self.mode, self.order, self.date_source, self.naming, self.metadata, self.season,
-                      self.quality):
+                      self.quality, self.container):
             shrinkable(combo)
         self.urls.setMinimumWidth(200)
 
@@ -328,6 +336,7 @@ class SubscriptionDialog(QDialog):
         form.addRow("File names:", self.naming)
         form.addRow("Episode metadata:", self.metadata)
         form.addRow("Video quality:", self.quality)
+        form.addRow("File type:", self.container)
         form.addRow("", self.enabled)
 
         self.hint = QLabel()
@@ -418,6 +427,7 @@ class SubscriptionDialog(QDialog):
             same_day_suffix=self.suffix.isChecked(),
             quality=self.quality.currentData(),
             videos_only=self.videos_only.isChecked(),
+            container=self.container.currentData(),
         )
 
 
@@ -462,9 +472,6 @@ class MainWindow(QMainWindow):
     tools_finished = Signal(str)
     q_update_done = Signal()
     q_log_line = Signal(str)
-    chap_log = Signal(str)
-    chap_status = Signal(str)
-    chap_done = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -475,11 +482,6 @@ class MainWindow(QMainWindow):
         self._tools_dlg = None
         # Only one download run at a time, shared with the scheduled task (see runlock.py)
         self.run_lock = RunLock()
-        self._chap: chapters.ChapterCheck | None = None
-        self._chap_manual = False
-        self._blocked_out = False
-        self._run_channels: list[str] | None = None
-        self._chap_thread: threading.Thread | None = None
         self.setWindowTitle(f"Red Rip {__version__} — YouTube to Jellyfin")
         self.setMinimumSize(420, 320)
         fit_to_screen(self, 1050, 720)
@@ -495,9 +497,6 @@ class MainWindow(QMainWindow):
         self.tools_progress.connect(self._on_tools_progress)
         self.tools_finished.connect(self._on_tools_finished)
         self.q_log_line.connect(self._q_append)
-        self.chap_log.connect(self._log_write)
-        self.chap_status.connect(self._on_chap_status)
-        self.chap_done.connect(self._on_chap_done)
 
         self._refresh_table()
         self._load_settings_into_form()
@@ -755,17 +754,10 @@ class MainWindow(QMainWindow):
         logs_btn.clicked.connect(lambda: open_path(logs_dir()))
         last_btn = QPushButton("View last scheduled log")
         last_btn.clicked.connect(self._view_last_scheduled_log)
-        self.chap_btn = QPushButton("Check for new chapters")
-        self.chap_btn.setToolTip(
-            "Compares the chapters of recent videos with YouTube's (uploaders often add or fix them\n"
-            "hours after uploading) and updates the files you already have where they differ.\n"
-            "Nothing is downloaded again. Also runs after each download (Settings → Downloading).")
-        self.chap_btn.clicked.connect(self._check_chapters_now)
         btns = FlowLayout()
         for b in (self.run_btn, self.dry_btn, self.pause_btn, self.stop_btn, self.stop_after_btn):
             btns.addWidget(b)
         btns.addStretch(1)
-        btns.addWidget(self.chap_btn)
         btns.addWidget(last_btn)
         btns.addWidget(logs_btn)
 
@@ -861,7 +853,7 @@ class MainWindow(QMainWindow):
             sb.setValue(sb.maximum())
 
     def _busy(self) -> bool:
-        return self.proc is not None or self.cooldown_timer.isActive() or self._chap is not None
+        return self.proc is not None or self.cooldown_timer.isActive()
 
     def _take_run_lock(self) -> bool:
         """The scheduled task (or another Red Rip window) may be downloading right now."""
@@ -908,9 +900,6 @@ class MainWindow(QMainWindow):
         self._block_waits = 0
         self._stop_after_pending = False
         self._stop_after_mark = 0
-        self._blocked_out = False
-        self._chap_manual = False
-        self._run_channels = match
         self._launch(match)
 
     def _launch(self, match: list[str] | None):
@@ -999,7 +988,6 @@ class MainWindow(QMainWindow):
                 return
             self._log_write(f"\n=== Still blocked after {self._block_waits - 1} waits; "
                             "giving up until the next run.\n")
-            self._blocked_out = True
             self._finish_run()
             return
         self._block_waits = 0
@@ -1036,76 +1024,6 @@ class MainWindow(QMainWindow):
         self._render_progress()
 
     def _finish_run(self):
-        """The downloads are done: check for late chapters (still holding the run lock),
-        then wrap up."""
-        s = self.state.settings
-        if not self._dry and not self._stopped and not self._blocked_out and s.chapter_check:
-            self._start_chapter_check(self._run_channels, force=False)
-            return
-        self._end_run(refresh=not self._dry)
-
-    # ---- chapters added on YouTube after the download (chapters.py)
-    def _check_chapters_now(self):
-        if self._busy():
-            QMessageBox.information(self, "Busy", "Wait for the current run to finish (or stop it) first.")
-            return
-        self._save_settings_from_form()
-        s = self.state.settings
-        if not (tools.is_executable(s.ytdlp_path) and tools.is_executable(s.ffmpeg_path)):
-            QMessageBox.information(self, "Tools needed",
-                                    "The chapter check needs yt-dlp and ffmpeg. Install them in Settings "
-                                    "(Download / update ytdl-sub, yt-dlp, deno and ffmpeg).")
-            return
-        if not self._take_run_lock():
-            return
-        runner.prune_logs()
-        self.log_file = open(runner.new_log_path("chapters"), "w", encoding="utf-8", errors="replace")
-        self.log.clear()
-        self._dry = False
-        self._stopped = False
-        self._chap_manual = True
-        self._batch = 0
-        self.progress = runner.ProgressTracker()
-        self._start_chapter_check(None, force=True)
-
-    def _start_chapter_check(self, channels: list[str] | None, force: bool):
-        import copy
-        self._set_running(True)
-        self.pause_btn.setEnabled(False)
-        self.stop_after_btn.setEnabled(False)
-        self.p_bar.hide()
-        self.p_title.setText("Checking for chapters added on YouTube")
-        self.p_stage.setText("")
-        check = chapters.ChapterCheck(copy.deepcopy(self.state), self.chap_log.emit, self.chap_status.emit,
-                                      channels=channels, force=force)
-        self._chap = check
-
-        def work():
-            try:
-                result = check.run()
-            except Exception as exc:
-                self.chap_log.emit(f"\nChapter check failed: {exc}\n")
-                result = None
-            self.chap_done.emit(result)
-        self._chap_thread = threading.Thread(target=work, daemon=True)
-        self._chap_thread.start()
-
-    @Slot(str)
-    def _on_chap_status(self, text: str):
-        if self._chap is not None:
-            self.p_stage.setText(text)
-
-    @Slot(object)
-    def _on_chap_done(self, result):
-        self._chap = None
-        added = bool(result and result.added)
-        self._end_run(refresh=added or not self._chap_manual)
-        if result is not None and not self._stopped:
-            self.p_title.setText("Chapter check finished")
-            self.p_stage.setText(f"{len(result.added)} video{'s' if len(result.added) != 1 else ''} got "
-                                 f"chapters · {result.checked} looked up on YouTube")
-
-    def _end_run(self, refresh: bool):
         if self.log_file:
             self.log_file.close()
             self.log_file = None
@@ -1116,7 +1034,7 @@ class MainWindow(QMainWindow):
             self.progress.stage = "stopped"
         self._render_progress()
         s = self.state.settings
-        if refresh and s.jellyfin_refresh and s.jellyfin_api_key:
+        if not self._dry and s.jellyfin_refresh and s.jellyfin_api_key:
             def work():
                 try:
                     self.log_line.emit(runner.refresh_jellyfin(s.jellyfin_url, s.jellyfin_api_key) + "\n")
@@ -1125,11 +1043,6 @@ class MainWindow(QMainWindow):
             threading.Thread(target=work, daemon=True).start()
 
     def _stop_run(self):
-        if self._chap is not None:
-            self._stopped = True
-            self._log_write("\nStopping the chapter check… (files that weren't finished are left as they were)\n")
-            self._chap.stop()
-            return
         if self.proc is None and self.cooldown_timer.isActive():
             self.cooldown_timer.stop()
             self._stopped = True
@@ -1209,7 +1122,6 @@ class MainWindow(QMainWindow):
     def _set_running(self, running: bool):
         self.run_btn.setEnabled(not running)
         self.dry_btn.setEnabled(not running)
-        self.chap_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.stop_after_btn.setEnabled(running)
         self.pause_btn.setEnabled(running and self.proc is not None)
@@ -1575,18 +1487,6 @@ class MainWindow(QMainWindow):
         self.f_block.toggled.connect(brow.setEnabled)
         self.f_chapters = QCheckBox("Embed chapter markers (an extra rewrite of each video that has chapters)")
         df.addRow("", wrapping_check(self.f_chapters, self.f_chapters.text()))
-        self.f_chapcheck = QCheckBox("After each run, update chapters the uploader added or changed on YouTube later")
-        self.f_chapcheck.setToolTip(
-            "For recent videos, ask YouTube for the video's details (no video is downloaded) and\n"
-            "compare its chapters with the file's. If they differ, YouTube's chapters are written into\n"
-            "your file and its description is updated. Each video is asked about at most once a day.")
-        self.f_chapdays = QSpinBox()
-        self.f_chapdays.setRange(1, 90)
-        self.f_chapdays.setPrefix("videos from the last ")
-        self.f_chapdays.setSuffix(" days")
-        df.addRow("", wrapping_check(self.f_chapcheck, self.f_chapcheck.text()))
-        df.addRow("", self.f_chapdays)
-        self.f_chapcheck.toggled.connect(self.f_chapdays.setEnabled)
 
         jf = QGroupBox("Jellyfin (optional) — refresh library after each run")
         self.f_jf_enabled = QCheckBox("Trigger a Jellyfin library scan after downloads")
@@ -1674,9 +1574,6 @@ class MainWindow(QMainWindow):
         self.f_vph.setEnabled(s.throttle_protection)
         self.f_autoupdate.setChecked(s.auto_update_ytdlsub)
         self.f_chapters.setChecked(s.embed_chapters)
-        self.f_chapcheck.setChecked(s.chapter_check)
-        self.f_chapdays.setValue(s.chapter_check_days)
-        self.f_chapdays.setEnabled(s.chapter_check)
         self.f_infojson.setChecked(s.keep_info_json)
         self.f_block.setChecked(s.pause_on_block)
         self.f_block_min.setValue(s.block_cooldown_min)
@@ -1706,8 +1603,6 @@ class MainWindow(QMainWindow):
         s.videos_per_hour = self.f_vph.value()
         s.auto_update_ytdlsub = self.f_autoupdate.isChecked()
         s.embed_chapters = self.f_chapters.isChecked()
-        s.chapter_check = self.f_chapcheck.isChecked()
-        s.chapter_check_days = self.f_chapdays.value()
         s.keep_info_json = self.f_infojson.isChecked()
         s.pause_on_block = self.f_block.isChecked()
         s.block_cooldown_min = self.f_block_min.value()
@@ -1821,7 +1716,7 @@ class MainWindow(QMainWindow):
                 self._download_tools()
 
     def closeEvent(self, event):
-        busy = self.proc is not None or self.q_proc is not None or self._chap is not None
+        busy = self.proc is not None or self.q_proc is not None
         if busy and QMessageBox.question(
             self, "Download running", "A download is still running. Stop it and quit?"
         ) != QMessageBox.Yes:
@@ -1837,9 +1732,6 @@ class MainWindow(QMainWindow):
             runner.kill_tree(self.q_proc.processId())
             self.q_proc.kill()
             self.q_proc.waitForFinished(3000)
-        if self._chap is not None:
-            self._chap.stop()  # kills ffmpeg; the half-written copy is deleted, the original kept
-            self._chap_thread.join(10)
         self.run_lock.release()
         self._save_settings_from_form()
         event.accept()
