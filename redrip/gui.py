@@ -757,8 +757,8 @@ class MainWindow(QMainWindow):
         last_btn.clicked.connect(self._view_last_scheduled_log)
         self.chap_btn = QPushButton("Check for new chapters")
         self.chap_btn.setToolTip(
-            "Asks YouTube whether recent videos that have no chapters have them now (uploaders often\n"
-            "add them hours after uploading), and adds them to the files you already have.\n"
+            "Compares the chapters of recent videos with YouTube's (uploaders often add or fix them\n"
+            "hours after uploading) and updates the files you already have where they differ.\n"
             "Nothing is downloaded again. Also runs after each download (Settings → Downloading).")
         self.chap_btn.clicked.connect(self._check_chapters_now)
         btns = FlowLayout()
@@ -1575,11 +1575,11 @@ class MainWindow(QMainWindow):
         self.f_block.toggled.connect(brow.setEnabled)
         self.f_chapters = QCheckBox("Embed chapter markers (an extra rewrite of each video that has chapters)")
         df.addRow("", wrapping_check(self.f_chapters, self.f_chapters.text()))
-        self.f_chapcheck = QCheckBox("After each run, add chapters the uploader added on YouTube later")
+        self.f_chapcheck = QCheckBox("After each run, update chapters the uploader added or changed on YouTube later")
         self.f_chapcheck.setToolTip(
-            "For recent videos whose file has no chapters, ask YouTube for the video's details\n"
-            "(no video is downloaded). If it has chapters now, they are added to your file and its\n"
-            "description is updated. Each video is asked about at most once a day.")
+            "For recent videos, ask YouTube for the video's details (no video is downloaded) and\n"
+            "compare its chapters with the file's. If they differ, YouTube's chapters are written into\n"
+            "your file and its description is updated. Each video is asked about at most once a day.")
         self.f_chapdays = QSpinBox()
         self.f_chapdays.setRange(1, 90)
         self.f_chapdays.setPrefix("videos from the last ")
