@@ -44,6 +44,17 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   `Season` folders: Jellyfin's code describes episodes nested in their own subfolders as "not officially supported".
 - **Chapter markers** (Settings): embedding chapters is yt-dlp's `Adding metadata to "…"` step, another full rewrite
   of each video that has chapters. Switch it off to save time if you don't use chapters in Jellyfin.
+- **Chapters added later**: many uploaders (VOD channels especially) add the chapter list hours after uploading,
+  after a scheduled run already downloaded the video. After each run, Red Rip looks at the videos from the last
+  7 days (Settings) whose file has no chapters and asks YouTube for that video's details only
+  (`yt-dlp --skip-download`, a few KB). If YouTube has chapters now, ffmpeg adds them to the file you already have
+  without re-encoding, and the `.nfo` description is updated. Nothing is downloaded again. Each video is asked
+  about at most once a day, with short pauses between videos. **Check for new chapters** on the Run & Schedule tab
+  runs it on demand.
+- **One run at a time**: a manual run and the scheduled task never download at the same time. Two ytdl-sub runs
+  in the same working folder overwrite each other's files, and videos end up without thumbnails or chapters
+  (ytdl-sub can't lock its working folder on Windows). If the scheduled run starts while you're running from the
+  app, it waits for your run to finish. If you click Run while the scheduled run is going, the app tells you.
 - **Episode metadata inside the video**: per channel, you can skip the per-episode `.nfo` files. The episode
   number, title, description, air date and genre are stored as tags in the `.mp4`, and the season comes from the
   `Season` folder. (MP4 stores its season/episode-number tags in one byte, so date-based numbers like 202202 can't
@@ -80,6 +91,8 @@ container image (a web-based config editor). Red Rip was previously named ytdl-s
   downloading (stage, MB downloaded, speed, progress bar), which are done, and which are up next. The log only
   follows new output while it's scrolled to the bottom, so you can scroll up and read.
 - **Jellyfin library refresh** after each run (optional; needs an API key).
+- **Works in small windows** (low-resolution screens, RDP): tabs scroll and rows of buttons wrap instead of
+  squeezing fields until they can't be edited.
 - **One-click setup**: downloads `ytdl-sub.exe`, `yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe` and `deno.exe` (the JavaScript runtime yt-dlp now needs for YouTube). It can also update ytdl-sub weekly before scheduled runs, because YouTube changes often break old yt-dlp versions.
 - Video quality presets (Max 480p – 2160p / best), a cookies.txt option, throttle protection, and a cap on downloads per run.
 
@@ -165,6 +178,8 @@ data\
     config.yaml, subscriptions.yaml   generated for ytdl-sub
     bin\                ytdl-sub.exe, deno.exe, ffmpeg.exe, ffprobe.exe
     logs\               run logs, crash.log, ytdl-sub error logs
+    run.lock            held while a run is downloading (one run at a time)
+    chapter-checks.json when each recent video was last checked for chapters on YouTube
     working\            temporary downloads (moved into your library when done)
 ```
 

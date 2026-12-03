@@ -9,16 +9,19 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QTime, QTimer, Signal, Slot
+from PySide6.QtCore import (
+    QObject, QPoint, QProcess, QProcessEnvironment, QRect, QSize, Qt, QThread, QTime, QTimer, Signal, Slot,
+)
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QDialogButtonBox, QFileDialog, QFormLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QListWidget, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QSpinBox, QTableWidget, QTableWidgetItem,
-    QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
+    QFrame, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMainWindow, QMessageBox,
+    QListWidget, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTimeEdit, QVBoxLayout, QWidget,
 )
 
-from . import __version__, archive, configgen, oscompat, quick, runner, scheduler, tools
+from . import __version__, archive, chapters, configgen, oscompat, quick, runner, scheduler, tools
+from .runlock import RunLock
 from .oscompat import EXE, IS_LINUX, IS_WINDOWS
 from .models import (
     ARCHIVE_ORDERS, COOKIE_BROWSERS, DATE_SOURCES, FILE_NAMINGS, METADATA_MODES, CONTENT_RATINGS, MODE_RECENT, MODES, QUALITY_PRESETS, SEASON_ORDERINGS, AppState,
@@ -66,9 +69,154 @@ def path_row(edit: QLineEdit, parent: QWidget, mode: str, caption: str, filt: st
             edit.setText(os.path.normpath(p))
 
     btn.clicked.connect(browse)
+    edit.setMinimumWidth(160)  # never squeezed so small the path can't be edited
     lay.addWidget(edit, 1)
     lay.addWidget(btn)
     return w
+
+
+# --------------------------------------------------------------------------- layout helpers
+# Small screens and small RDP windows: content scrolls and rows of buttons wrap, instead of
+# Qt squeezing every field below the size it needs to be usable.
+
+class FlowLayout(QLayout):
+    """Lays widgets out left to right and wraps them onto further lines when the row is
+    too narrow (Qt's flow layout example). addStretch() pushes the widgets after it to
+    the right end of the line while everything fits on one line."""
+
+    def __init__(self, parent: QWidget | None = None, spacing: int = 6):
+        super().__init__(parent)
+        self._items = []
+        self._stretch_at: int | None = None
+        self.setContentsMargins(0, 0, 0, 0)
+        self.setSpacing(spacing)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def addStretch(self, _stretch: int = 1):
+        self._stretch_at = len(self._items)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientations()
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self):
+        w = sum(i.sizeHint().width() for i in self._items) + self.spacing() * max(0, len(self._items) - 1)
+        h = max((i.sizeHint().height() for i in self._items), default=0)
+        m = self.contentsMargins()
+        return QSize(w + m.left() + m.right(), h + m.top() + m.bottom())
+
+    def minimumSize(self):
+        size = QSize()
+        for i in self._items:
+            size = size.expandedTo(i.minimumSize()).expandedTo(QSize(i.sizeHint().width(), 0))
+        m = self.contentsMargins()
+        return size + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _do_layout(self, rect: QRect, apply: bool) -> int:
+        m = self.contentsMargins()
+        r = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        entries = [(k, i) for k, i in enumerate(self._items) if not (i.widget() and i.widget().isHidden())]
+        sp = self.spacing()
+        hints = [i.sizeHint() for _, i in entries]
+        total = sum(h.width() for h in hints) + sp * max(0, len(hints) - 1)
+        if total <= r.width():  # everything on one line
+            if apply:
+                right = [n for n, (k, _) in enumerate(entries)
+                         if self._stretch_at is not None and k >= self._stretch_at]
+                rest = sum(hints[n].width() for n in right) + sp * max(0, len(right) - 1)
+                x = r.x()
+                for n, (_, item) in enumerate(entries):
+                    if right and n == right[0]:
+                        x = max(x, r.right() + 1 - rest)
+                    item.setGeometry(QRect(QPoint(x, r.y()), hints[n]))
+                    x += hints[n].width() + sp
+            return max((h.height() for h in hints), default=0) + m.top() + m.bottom()
+        x, y, line_h = r.x(), r.y(), 0
+        for n, (_, item) in enumerate(entries):
+            hint = hints[n]
+            if x > r.x() and x + hint.width() > r.right() + 1:
+                x, y, line_h = r.x(), y + line_h + sp, 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), QSize(min(hint.width(), r.width()), hint.height())))
+            x += hint.width() + sp
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y() + m.bottom()
+
+
+def scrollable(content: QWidget) -> QScrollArea:
+    """content inside a frameless scroll area: scroll bars appear when the window is
+    smaller than what content needs, instead of squeezing its fields."""
+    area = QScrollArea()
+    area.setWidget(content)
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.NoFrame)
+    return area
+
+
+def roomy_form(form: QFormLayout) -> QFormLayout:
+    """Fields use the width there is; the same look on every platform style."""
+    form.setRowWrapPolicy(QFormLayout.DontWrapRows)
+    form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+    return form
+
+
+def shrinkable(combo: QComboBox, chars: int = 18) -> QComboBox:
+    """A combo box with long entries may get narrower than its longest entry (the drop
+    down list still shows them in full)."""
+    combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+    combo.setMinimumContentsLength(chars)
+    combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+    return combo
+
+
+def wrapping_check(box: QCheckBox, text: str) -> QWidget:
+    """A check box whose label wraps onto more lines when space is short (QCheckBox's own
+    text never wraps, so a long one forces the whole window wide). Clicking the text
+    toggles the box, like a normal check box label."""
+    w = QWidget()
+    lay = QHBoxLayout(w)
+    lay.setContentsMargins(0, 0, 0, 0)
+    box.setText("")
+    label = QLabel(text)
+    label.setWordWrap(True)
+    label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+    label.setMinimumWidth(180)
+    label.mousePressEvent = lambda _e: box.isEnabled() and box.toggle()
+    lay.addWidget(box, 0, Qt.AlignTop)
+    lay.addWidget(label, 1)
+    if box.toolTip():
+        label.setToolTip(box.toolTip())
+    return w
+
+
+def fit_to_screen(widget: QWidget, width: int, height: int) -> None:
+    """Resize, but never larger than the screen's usable area (small monitors, RDP)."""
+    screen = widget.screen() or QApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        width = min(width, int(avail.width() * 0.95))
+        height = min(height, int(avail.height() * 0.92))
+    widget.resize(width, height)
 
 
 # --------------------------------------------------------------------------- dialogs
@@ -77,7 +225,6 @@ class SubscriptionDialog(QDialog):
     def __init__(self, parent: QWidget, sub: Subscription | None, existing_names: set[str]):
         super().__init__(parent)
         self.setWindowTitle("Edit channel" if sub else "Add channel")
-        self.setMinimumWidth(560)
         self.existing_names = existing_names
         sub = sub or Subscription(name="", urls=[])
 
@@ -159,10 +306,15 @@ class SubscriptionDialog(QDialog):
         self.enabled = QCheckBox("Enabled")
         self.enabled.setChecked(sub.enabled)
 
-        form = QFormLayout()
+        for combo in (self.mode, self.order, self.date_source, self.naming, self.metadata, self.season,
+                      self.quality):
+            shrinkable(combo)
+        self.urls.setMinimumWidth(200)
+
+        form = roomy_form(QFormLayout())
         form.addRow("Show name:", self.name)
         form.addRow("Channel / playlist URL(s):", self.urls)
-        form.addRow("", self.videos_only)
+        form.addRow("", wrapping_check(self.videos_only, self.videos_only.text()))
         form.addRow("What to download:", self.mode)
         form.addRow("Date range:", self.days)
         form.addRow("Keep at most:", self.max_files)
@@ -171,7 +323,7 @@ class SubscriptionDialog(QDialog):
         form.addRow("Genre (Jellyfin):", self.genre)
         form.addRow("Content rating:", self.rating)
         form.addRow("Season / episode numbering:", self.season)
-        form.addRow("", self.suffix)
+        form.addRow("", wrapping_check(self.suffix, self.suffix.text()))
         form.addRow("Air date from:", self.date_source)
         form.addRow("File names:", self.naming)
         form.addRow("Episode metadata:", self.metadata)
@@ -186,10 +338,16 @@ class SubscriptionDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        body = QWidget()
+        bl = QVBoxLayout(body)
+        bl.addLayout(form)
+        bl.addWidget(self.hint)
+        bl.addStretch(1)
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
-        lay.addWidget(self.hint)
+        lay.addWidget(scrollable(body), 1)  # OK / Cancel stay visible below the scrolling part
         lay.addWidget(buttons)
+        hint = body.sizeHint()
+        fit_to_screen(self, max(600, hint.width() + 40), hint.height() + buttons.sizeHint().height() + 50)
         self.mode.currentIndexChanged.connect(self._update_mode)
         self.metadata.currentIndexChanged.connect(self._update_naming)
         self._update_naming()
@@ -267,7 +425,7 @@ class TextViewer(QDialog):
     def __init__(self, parent, title: str, text: str):
         super().__init__(parent)
         self.setWindowTitle(title)
-        self.resize(820, 600)
+        fit_to_screen(self, 820, 600)
         view = QPlainTextEdit(text)
         view.setReadOnly(True)
         view.setFont(mono_font())
@@ -304,6 +462,9 @@ class MainWindow(QMainWindow):
     tools_finished = Signal(str)
     q_update_done = Signal()
     q_log_line = Signal(str)
+    chap_log = Signal(str)
+    chap_status = Signal(str)
+    chap_done = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -312,20 +473,31 @@ class MainWindow(QMainWindow):
         self.log_file = None
         self._tools_thread = None
         self._tools_dlg = None
+        # Only one download run at a time, shared with the scheduled task (see runlock.py)
+        self.run_lock = RunLock()
+        self._chap: chapters.ChapterCheck | None = None
+        self._chap_manual = False
+        self._blocked_out = False
+        self._run_channels: list[str] | None = None
+        self._chap_thread: threading.Thread | None = None
         self.setWindowTitle(f"Red Rip {__version__} — YouTube to Jellyfin")
-        self.resize(1050, 720)
+        self.setMinimumSize(420, 320)
+        fit_to_screen(self, 1050, 720)
 
         tabs = QTabWidget()
-        tabs.addTab(self._build_channels_tab(), "Channels")
-        tabs.addTab(self._build_run_tab(), "Run && Schedule")
-        tabs.addTab(self._build_quick_tab(), "Quick download")
-        tabs.addTab(self._build_settings_tab(), "Settings")
+        tabs.addTab(scrollable(self._build_channels_tab()), "Channels")
+        tabs.addTab(scrollable(self._build_run_tab()), "Run && Schedule")
+        tabs.addTab(scrollable(self._build_quick_tab()), "Quick download")
+        tabs.addTab(scrollable(self._build_settings_tab()), "Settings")
         self.setCentralWidget(tabs)
         self.log_line.connect(self._append_log)
         self.sched_status_text.connect(self.sched_status.setText)
         self.tools_progress.connect(self._on_tools_progress)
         self.tools_finished.connect(self._on_tools_finished)
         self.q_log_line.connect(self._q_append)
+        self.chap_log.connect(self._log_write)
+        self.chap_status.connect(self._on_chap_status)
+        self.chap_done.connect(self._on_chap_done)
 
         self._refresh_table()
         self._load_settings_into_form()
@@ -342,6 +514,7 @@ class MainWindow(QMainWindow):
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.table.setMinimumHeight(140)
         self.table.doubleClicked.connect(self._edit_sub)
         self.table.itemChanged.connect(self._on_item_changed)
 
@@ -362,7 +535,7 @@ class MainWindow(QMainWindow):
                          "whole channel again and replaces existing files.")
         reset.clicked.connect(self._reset_history)
 
-        btns = QHBoxLayout()
+        btns = FlowLayout()
         for b in (add, edit, remove):
             btns.addWidget(b)
         btns.addStretch(1)
@@ -441,9 +614,12 @@ class MainWindow(QMainWindow):
         if len(rows) != 1:
             QMessageBox.information(self, "Select a channel", "Select one channel first.")
             return None
-        if self.proc is not None:
+        if self._busy():
             QMessageBox.information(self, "Busy", "Wait for the current download to finish (or stop it) first.")
             return None
+        if not self._take_run_lock():  # e.g. the scheduled run is using the download history
+            return None
+        self.run_lock.release()
         self._save_settings_from_form()
         sub = self.state.subscriptions[rows[0]]
         path = archive.find_archive(self.state, sub)
@@ -543,11 +719,12 @@ class MainWindow(QMainWindow):
              "doesn't need to be open. If the PC was off or asleep, the run happens as soon as it's "
              "back. To also run while logged out: <code>loginctl enable-linger</code>."))
         note.setWordWrap(True)
-        row = QHBoxLayout()
+        row = FlowLayout()
         row.addWidget(self.sched_enabled)
         row.addWidget(self.sched_time)
         row.addStretch(1)
         row.addWidget(apply_btn)
+        self.sched_status.setWordWrap(True)
         sl = QVBoxLayout(sched)
         sl.addLayout(row)
         sl.addWidget(self.sched_status)
@@ -578,10 +755,17 @@ class MainWindow(QMainWindow):
         logs_btn.clicked.connect(lambda: open_path(logs_dir()))
         last_btn = QPushButton("View last scheduled log")
         last_btn.clicked.connect(self._view_last_scheduled_log)
-        btns = QHBoxLayout()
+        self.chap_btn = QPushButton("Check for new chapters")
+        self.chap_btn.setToolTip(
+            "Asks YouTube whether recent videos that have no chapters have them now (uploaders often\n"
+            "add them hours after uploading), and adds them to the files you already have.\n"
+            "Nothing is downloaded again. Also runs after each download (Settings → Downloading).")
+        self.chap_btn.clicked.connect(self._check_chapters_now)
+        btns = FlowLayout()
         for b in (self.run_btn, self.dry_btn, self.pause_btn, self.stop_btn, self.stop_after_btn):
             btns.addWidget(b)
         btns.addStretch(1)
+        btns.addWidget(self.chap_btn)
         btns.addWidget(last_btn)
         btns.addWidget(logs_btn)
 
@@ -597,6 +781,7 @@ class MainWindow(QMainWindow):
         self.p_bar.hide()
         self.p_list = QListWidget()
         self.p_list.setMaximumHeight(140)
+        self.p_list.setMinimumHeight(60)
         self.p_list.setToolTip("Videos in this batch, in download order:\n"
                                "▶ downloading now   ✓ done   · up next   ↷ skipped   ✗ failed")
         pl = QVBoxLayout(prog)
@@ -618,6 +803,7 @@ class MainWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setFont(mono_font())
         self.log.setMaximumBlockCount(20000)
+        self.log.setMinimumHeight(120)
 
         lay = QVBoxLayout(w)
         lay.addWidget(sched)
@@ -674,8 +860,22 @@ class MainWindow(QMainWindow):
         if at_bottom:
             sb.setValue(sb.maximum())
 
+    def _busy(self) -> bool:
+        return self.proc is not None or self.cooldown_timer.isActive() or self._chap is not None
+
+    def _take_run_lock(self) -> bool:
+        """The scheduled task (or another Red Rip window) may be downloading right now."""
+        if self.run_lock.acquire("a run started from the Red Rip window"):
+            return True
+        QMessageBox.information(
+            self, "Another run is going",
+            f"{self.run_lock.holder()} is downloading right now.\n\n"
+            "Two runs at once would download into the same temporary folder and break each other's "
+            "files, so wait for it to finish, then try again. (Its progress is in the logs folder.)")
+        return False
+
     def _start_run(self, dry_run: bool, selected_only: bool = False):
-        if self.proc is not None or self.cooldown_timer.isActive():
+        if self._busy():
             QMessageBox.information(self, "Busy", "A download is already running (or waiting to resume).")
             return
         self._save_settings_from_form()
@@ -694,6 +894,8 @@ class MainWindow(QMainWindow):
             if disabled:
                 QMessageBox.information(self, "Disabled", "Enable these first: " + ", ".join(disabled))
                 return
+        if not self._take_run_lock():
+            return
 
         runner.prune_logs()
         log_path = runner.new_log_path("dryrun" if dry_run else "manual")
@@ -706,6 +908,9 @@ class MainWindow(QMainWindow):
         self._block_waits = 0
         self._stop_after_pending = False
         self._stop_after_mark = 0
+        self._blocked_out = False
+        self._chap_manual = False
+        self._run_channels = match
         self._launch(match)
 
     def _launch(self, match: list[str] | None):
@@ -794,6 +999,7 @@ class MainWindow(QMainWindow):
                 return
             self._log_write(f"\n=== Still blocked after {self._block_waits - 1} waits; "
                             "giving up until the next run.\n")
+            self._blocked_out = True
             self._finish_run()
             return
         self._block_waits = 0
@@ -830,16 +1036,87 @@ class MainWindow(QMainWindow):
         self._render_progress()
 
     def _finish_run(self):
+        """The downloads are done: check for late chapters (still holding the run lock),
+        then wrap up."""
+        s = self.state.settings
+        if not self._dry and not self._stopped and not self._blocked_out and s.chapter_check:
+            self._start_chapter_check(self._run_channels, force=False)
+            return
+        self._end_run(refresh=not self._dry)
+
+    # ---- chapters added on YouTube after the download (chapters.py)
+    def _check_chapters_now(self):
+        if self._busy():
+            QMessageBox.information(self, "Busy", "Wait for the current run to finish (or stop it) first.")
+            return
+        self._save_settings_from_form()
+        s = self.state.settings
+        if not (tools.is_executable(s.ytdlp_path) and tools.is_executable(s.ffmpeg_path)):
+            QMessageBox.information(self, "Tools needed",
+                                    "The chapter check needs yt-dlp and ffmpeg. Install them in Settings "
+                                    "(Download / update ytdl-sub, yt-dlp, deno and ffmpeg).")
+            return
+        if not self._take_run_lock():
+            return
+        runner.prune_logs()
+        self.log_file = open(runner.new_log_path("chapters"), "w", encoding="utf-8", errors="replace")
+        self.log.clear()
+        self._dry = False
+        self._stopped = False
+        self._chap_manual = True
+        self._batch = 0
+        self.progress = runner.ProgressTracker()
+        self._start_chapter_check(None, force=True)
+
+    def _start_chapter_check(self, channels: list[str] | None, force: bool):
+        import copy
+        self._set_running(True)
+        self.pause_btn.setEnabled(False)
+        self.stop_after_btn.setEnabled(False)
+        self.p_bar.hide()
+        self.p_title.setText("Checking for chapters added on YouTube")
+        self.p_stage.setText("")
+        check = chapters.ChapterCheck(copy.deepcopy(self.state), self.chap_log.emit, self.chap_status.emit,
+                                      channels=channels, force=force)
+        self._chap = check
+
+        def work():
+            try:
+                result = check.run()
+            except Exception as exc:
+                self.chap_log.emit(f"\nChapter check failed: {exc}\n")
+                result = None
+            self.chap_done.emit(result)
+        self._chap_thread = threading.Thread(target=work, daemon=True)
+        self._chap_thread.start()
+
+    @Slot(str)
+    def _on_chap_status(self, text: str):
+        if self._chap is not None:
+            self.p_stage.setText(text)
+
+    @Slot(object)
+    def _on_chap_done(self, result):
+        self._chap = None
+        added = bool(result and result.added)
+        self._end_run(refresh=added or not self._chap_manual)
+        if result is not None and not self._stopped:
+            self.p_title.setText("Chapter check finished")
+            self.p_stage.setText(f"{len(result.added)} video{'s' if len(result.added) != 1 else ''} got "
+                                 f"chapters · {result.checked} looked up on YouTube")
+
+    def _end_run(self, refresh: bool):
         if self.log_file:
             self.log_file.close()
             self.log_file = None
+        self.run_lock.release()
         self._set_running(False)
         self.progress.finish()
         if self._stopped:
             self.progress.stage = "stopped"
         self._render_progress()
         s = self.state.settings
-        if not self._dry and s.jellyfin_refresh and s.jellyfin_api_key:
+        if refresh and s.jellyfin_refresh and s.jellyfin_api_key:
             def work():
                 try:
                     self.log_line.emit(runner.refresh_jellyfin(s.jellyfin_url, s.jellyfin_api_key) + "\n")
@@ -848,6 +1125,11 @@ class MainWindow(QMainWindow):
             threading.Thread(target=work, daemon=True).start()
 
     def _stop_run(self):
+        if self._chap is not None:
+            self._stopped = True
+            self._log_write("\nStopping the chapter check… (files that weren't finished are left as they were)\n")
+            self._chap.stop()
+            return
         if self.proc is None and self.cooldown_timer.isActive():
             self.cooldown_timer.stop()
             self._stopped = True
@@ -927,6 +1209,7 @@ class MainWindow(QMainWindow):
     def _set_running(self, running: bool):
         self.run_btn.setEnabled(not running)
         self.dry_btn.setEnabled(not running)
+        self.chap_btn.setEnabled(not running)
         self.stop_btn.setEnabled(running)
         self.stop_after_btn.setEnabled(running)
         self.pause_btn.setEnabled(running and self.proc is not None)
@@ -981,6 +1264,7 @@ class MainWindow(QMainWindow):
         paste.clicked.connect(lambda: self.q_url.setText(QApplication.clipboard().text().strip()))
         add = QPushButton("⬇  Download")
         add.clicked.connect(self._q_add)
+        self.q_url.setMinimumWidth(200)
         row = QHBoxLayout()
         row.addWidget(self.q_url, 1)
         row.addWidget(paste)
@@ -991,7 +1275,7 @@ class MainWindow(QMainWindow):
             self.q_quality.addItem(label, key)
         self.q_quality.setCurrentIndex(max(0, self.q_quality.findData(self.state.settings.quick_quality)))
         self.q_folder = QLineEdit(self.state.settings.quick_folder or str(quick.default_folder()))
-        opts = QFormLayout()
+        opts = roomy_form(QFormLayout())
         opts.addRow("Quality:", self.q_quality)
         opts.addRow("Save to:", path_row(self.q_folder, w, "dir", "Quick download folder"))
 
@@ -1009,7 +1293,7 @@ class MainWindow(QMainWindow):
         clear.clicked.connect(self._q_clear)
         open_dir = QPushButton("Open folder")
         open_dir.clicked.connect(lambda: open_path(Path(self.q_folder.text().strip() or quick.default_folder())))
-        brow = QHBoxLayout()
+        brow = FlowLayout()
         brow.addWidget(cancel)
         brow.addWidget(clear)
         brow.addStretch(1)
@@ -1018,6 +1302,8 @@ class MainWindow(QMainWindow):
         self.q_log.setReadOnly(True)
         self.q_log.setFont(mono_font())
         self.q_log.setMaximumBlockCount(5000)
+        self.q_log.setMinimumHeight(100)
+        self.q_list.setMinimumHeight(80)
 
         self.q_items: list[dict] = []
         self.q_proc: QProcess | None = None
@@ -1214,7 +1500,7 @@ class MainWindow(QMainWindow):
 
         exe_filter = oscompat.exe_filter()
         paths = QGroupBox("Library && tools")
-        pf = QFormLayout(paths)
+        pf = roomy_form(QFormLayout(paths))
         pf.addRow("Jellyfin library folder:", path_row(self.f_library, w, "dir", "Jellyfin library folder"))
         pf.addRow("Working folder:", path_row(self.f_working, w, "dir", "Working folder"))
         pf.addRow(f"ytdl-sub{EXE}:", path_row(self.f_ytdlsub, w, "file", "ytdl-sub executable", exe_filter))
@@ -1227,7 +1513,8 @@ class MainWindow(QMainWindow):
         pf.addRow("", dl_btn)
 
         dl = QGroupBox("Downloading")
-        df = QFormLayout(dl)
+        df = roomy_form(QFormLayout(dl))
+        shrinkable(self.f_quality, 12)
         df.addRow("Default video quality:", self.f_quality)
         df.addRow("Max new videos per channel per run:", self.f_maxdl)
         df.addRow("Cookies file:", path_row(self.f_cookies, w, "file", "cookies.txt", "Text files (*.txt);;All files (*)"))
@@ -1238,8 +1525,8 @@ class MainWindow(QMainWindow):
             "Fixes YouTube's 'Sign in to confirm you're not a bot' by using the YouTube login of a\n"
             "browser on this PC. Sign in to YouTube in that browser first.\n\n"
             "Consider a secondary Google account: YouTube can restrict accounts used for bulk downloading.")
-        df.addRow("Cookies from browser:", self.f_cookie_browser)
-        df.addRow("", self.f_throttle)
+        df.addRow("Cookies from browser:", shrinkable(self.f_cookie_browser))
+        df.addRow("", wrapping_check(self.f_throttle, self.f_throttle.text()))
         self.f_rate = QDoubleSpinBox()
         self.f_rate.setRange(0, 1000)
         self.f_rate.setDecimals(1)
@@ -1258,9 +1545,9 @@ class MainWindow(QMainWindow):
                               "Uses throttle protection's pauses, so it needs that option on.")
         df.addRow("Max videos per hour:", self.f_vph)
         self.f_throttle.toggled.connect(self.f_vph.setEnabled)
-        df.addRow("", self.f_autoupdate)
+        df.addRow("", wrapping_check(self.f_autoupdate, self.f_autoupdate.text()))
         self.f_infojson = QCheckBox("Keep a .info.json file next to each video (raw YouTube metadata; not used by Jellyfin)")
-        df.addRow("", self.f_infojson)
+        df.addRow("", wrapping_check(self.f_infojson, self.f_infojson.text()))
         self.f_block = QCheckBox("When YouTube blocks or rate-limits, stop and wait instead of skipping ahead")
         self.f_block.setToolTip("On 'Sign in to confirm you're not a bot' or 'rate-limited' errors, ytdl-sub would\n"
                                 "carry on with older videos. Instead, stop, wait, and resume in order.")
@@ -1271,18 +1558,28 @@ class MainWindow(QMainWindow):
         self.f_block_tries.setRange(0, 20)
         self.f_block_tries.setSuffix(" waits per run")
         brow = QWidget()
-        bl = QHBoxLayout(brow)
-        bl.setContentsMargins(0, 0, 0, 0)
+        bl = FlowLayout(brow)
         bl.addWidget(QLabel("Wait"))
         bl.addWidget(self.f_block_min)
         bl.addWidget(QLabel("before retrying, up to"))
         bl.addWidget(self.f_block_tries)
-        bl.addStretch(1)
-        df.addRow("", self.f_block)
+        df.addRow("", wrapping_check(self.f_block, self.f_block.text()))
         df.addRow("", brow)
         self.f_block.toggled.connect(brow.setEnabled)
         self.f_chapters = QCheckBox("Embed chapter markers (an extra rewrite of each video that has chapters)")
-        df.addRow("", self.f_chapters)
+        df.addRow("", wrapping_check(self.f_chapters, self.f_chapters.text()))
+        self.f_chapcheck = QCheckBox("After each run, add chapters the uploader added on YouTube later")
+        self.f_chapcheck.setToolTip(
+            "For recent videos whose file has no chapters, ask YouTube for the video's details\n"
+            "(no video is downloaded). If it has chapters now, they are added to your file and its\n"
+            "description is updated. Each video is asked about at most once a day.")
+        self.f_chapdays = QSpinBox()
+        self.f_chapdays.setRange(1, 90)
+        self.f_chapdays.setPrefix("videos from the last ")
+        self.f_chapdays.setSuffix(" days")
+        df.addRow("", wrapping_check(self.f_chapcheck, self.f_chapcheck.text()))
+        df.addRow("", self.f_chapdays)
+        self.f_chapcheck.toggled.connect(self.f_chapdays.setEnabled)
 
         jf = QGroupBox("Jellyfin (optional) — refresh library after each run")
         self.f_jf_enabled = QCheckBox("Trigger a Jellyfin library scan after downloads")
@@ -1292,8 +1589,8 @@ class MainWindow(QMainWindow):
         self.f_jf_key.setPlaceholderText("Dashboard → API Keys → +")
         test_btn = QPushButton("Test connection")
         test_btn.clicked.connect(self._test_jellyfin)
-        jff = QFormLayout(jf)
-        jff.addRow("", self.f_jf_enabled)
+        jff = roomy_form(QFormLayout(jf))
+        jff.addRow("", wrapping_check(self.f_jf_enabled, self.f_jf_enabled.text()))
         jff.addRow("Server URL:", self.f_jf_url)
         jff.addRow("API key:", self.f_jf_key)
         jff.addRow("", test_btn)
@@ -1304,7 +1601,7 @@ class MainWindow(QMainWindow):
         preview_btn.clicked.connect(self._preview_yaml)
         folder_btn = QPushButton("Open app data folder")
         folder_btn.clicked.connect(lambda: open_path(app_dir()))
-        bl = QHBoxLayout()
+        bl = FlowLayout()
         bl.addWidget(save_btn)
         if IS_LINUX and oscompat.appimage_path() is not None:
             self.menu_btn = QPushButton()
@@ -1370,6 +1667,9 @@ class MainWindow(QMainWindow):
         self.f_vph.setEnabled(s.throttle_protection)
         self.f_autoupdate.setChecked(s.auto_update_ytdlsub)
         self.f_chapters.setChecked(s.embed_chapters)
+        self.f_chapcheck.setChecked(s.chapter_check)
+        self.f_chapdays.setValue(s.chapter_check_days)
+        self.f_chapdays.setEnabled(s.chapter_check)
         self.f_infojson.setChecked(s.keep_info_json)
         self.f_block.setChecked(s.pause_on_block)
         self.f_block_min.setValue(s.block_cooldown_min)
@@ -1399,6 +1699,8 @@ class MainWindow(QMainWindow):
         s.videos_per_hour = self.f_vph.value()
         s.auto_update_ytdlsub = self.f_autoupdate.isChecked()
         s.embed_chapters = self.f_chapters.isChecked()
+        s.chapter_check = self.f_chapcheck.isChecked()
+        s.chapter_check_days = self.f_chapdays.value()
         s.keep_info_json = self.f_infojson.isChecked()
         s.pause_on_block = self.f_block.isChecked()
         s.block_cooldown_min = self.f_block_min.value()
@@ -1512,7 +1814,7 @@ class MainWindow(QMainWindow):
                 self._download_tools()
 
     def closeEvent(self, event):
-        busy = self.proc is not None or self.q_proc is not None
+        busy = self.proc is not None or self.q_proc is not None or self._chap is not None
         if busy and QMessageBox.question(
             self, "Download running", "A download is still running. Stop it and quit?"
         ) != QMessageBox.Yes:
@@ -1528,6 +1830,10 @@ class MainWindow(QMainWindow):
             runner.kill_tree(self.q_proc.processId())
             self.q_proc.kill()
             self.q_proc.waitForFinished(3000)
+        if self._chap is not None:
+            self._chap.stop()  # kills ffmpeg; the half-written copy is deleted, the original kept
+            self._chap_thread.join(10)
+        self.run_lock.release()
         self._save_settings_from_form()
         event.accept()
 
