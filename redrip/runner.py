@@ -13,10 +13,15 @@ import urllib.request
 from pathlib import Path
 
 from . import configgen, net
+from .runlock import RunLock
 from .models import MODE_ALL, AppState, app_dir, bin_dir, logs_dir
 from .oscompat import restore_system_env
 
 CREATE_NO_WINDOW = 0x08000000  # don't flash a console window from the scheduled task
+
+# A scheduled run that finds another run going (e.g. "Run now" in the app) waits for it.
+LOCK_WAIT_S = 6 * 3600
+LOCK_POLL_S = 30
 
 # Safety cap on back-to-back batches in one run (5 videos x 400 = 2000 videos).
 MAX_BATCHES = 400
@@ -265,14 +270,22 @@ def run_headless() -> int:
             log.flush()
 
         if state.settings.auto_update_ytdlsub:
+            from . import tools
             try:
-                from . import tools
                 msg = tools.update_ytdlsub_if_stale(state.settings, max_age_days=7)
                 if msg:
                     say(msg)
                     state.save()
             except Exception as exc:  # update failure must not block the run
                 say(f"ytdl-sub auto-update failed (continuing with current version): {exc}")
+            if state.settings.chapter_check:  # the chapter check asks YouTube through yt-dlp
+                try:
+                    msg = tools.update_ytdlp_if_stale(state.settings)
+                    if msg:
+                        say(msg)
+                        state.save()
+                except Exception as exc:
+                    say(f"yt-dlp auto-update failed (continuing with current version): {exc}")
         if not state.settings.deno_path:
             try:
                 from . import tools
@@ -288,59 +301,85 @@ def run_headless() -> int:
                 say(f"CONFIG ERROR: {e}")
             return 2
 
-        flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        match: list[str] | None = None
-        code = 0
-        s = state.settings
-        blocks_in_a_row = 0
-        batch = 0
-        while batch < MAX_BATCHES:
-            batch += 1
-            cmd = build_command(state, match=match)
-            if batch > 1:
-                say(f"--- Batch {batch}: {', '.join(match) if match else 'all channels'} ---")
-            say("Running: " + subprocess.list2cmdline(cmd))
-            tracker = BatchTracker()
-            proc = subprocess.Popen(
-                cmd, cwd=str(app_dir()), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, creationflags=flags, env=child_env(),
-            )
-            assert proc.stdout is not None
-            stopped_for_block = False
-            for raw in proc.stdout:
-                text = raw.decode("utf-8", errors="replace")
-                tracker.feed(text)
-                log.write(text)
-                log.flush()
-                if tracker.blocked and s.pause_on_block and not stopped_for_block:
-                    stopped_for_block = True
-                    say(f"YouTube is blocking requests: {tracker.blocked}")
-                    say("Stopping now so ytdl-sub doesn't skip ahead to older videos.")
-                    kill_tree(proc.pid)
-            code = proc.wait()
-            say(f"ytdl-sub exited with code {code}")
-            if stopped_for_block:
-                blocks_in_a_row += 1
-                if blocks_in_a_row > max(0, s.block_max_retries):
-                    say(f"Still blocked after {blocks_in_a_row - 1} waits; giving up until the next run.")
-                    break
-                mins = max(1, s.block_cooldown_min)
-                say(f"Waiting {mins} minute{'s' if mins != 1 else ''} before trying again "
-                    f"(wait {blocks_in_a_row} of {s.block_max_retries}).")
-                time.sleep(mins * 60)
-                batch -= 1  # the blocked attempt doesn't count as a batch
-                continue    # same channels again; newest-first, so the blocked videos come first
-            blocks_in_a_row = 0
-            match = tracker.next_batch(state)
-            if not match:
-                break
+        lock = RunLock()
+        if not lock.acquire("the scheduled run"):
+            say(f"Waiting: {lock.holder()} is downloading. Two runs at once would "
+                "overwrite each other's files.")
+            waited = 0
+            while not lock.acquire("the scheduled run"):
+                if waited >= LOCK_WAIT_S:
+                    say("Still busy after 6 hours; skipping this scheduled run.")
+                    return 3
+                time.sleep(LOCK_POLL_S)
+                waited += LOCK_POLL_S
+            say("The other run finished; starting.")
+        with lock:
+            state = AppState.load()  # the other run may have changed settings
+            return _headless_downloads(state, say, log)
 
-        if s.jellyfin_refresh and s.jellyfin_api_key:
-            try:
-                say(refresh_jellyfin(s.jellyfin_url, s.jellyfin_api_key))
-            except Exception as exc:
-                say(f"Jellyfin refresh failed: {exc}")
-        return code
+
+def _headless_downloads(state: AppState, say, log) -> int:
+    """The download batches, chapter check and Jellyfin refresh of a scheduled run."""
+    flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    match: list[str] | None = None
+    code = 0
+    s = state.settings
+    blocks_in_a_row = 0
+    batch = 0
+    while batch < MAX_BATCHES:
+        batch += 1
+        cmd = build_command(state, match=match)
+        if batch > 1:
+            say(f"--- Batch {batch}: {', '.join(match) if match else 'all channels'} ---")
+        say("Running: " + subprocess.list2cmdline(cmd))
+        tracker = BatchTracker()
+        proc = subprocess.Popen(
+            cmd, cwd=str(app_dir()), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, creationflags=flags, env=child_env(),
+        )
+        assert proc.stdout is not None
+        stopped_for_block = False
+        for raw in proc.stdout:
+            text = raw.decode("utf-8", errors="replace")
+            tracker.feed(text)
+            log.write(text)
+            log.flush()
+            if tracker.blocked and s.pause_on_block and not stopped_for_block:
+                stopped_for_block = True
+                say(f"YouTube is blocking requests: {tracker.blocked}")
+                say("Stopping now so ytdl-sub doesn't skip ahead to older videos.")
+                kill_tree(proc.pid)
+        code = proc.wait()
+        say(f"ytdl-sub exited with code {code}")
+        if stopped_for_block:
+            blocks_in_a_row += 1
+            if blocks_in_a_row > max(0, s.block_max_retries):
+                say(f"Still blocked after {blocks_in_a_row - 1} waits; giving up until the next run.")
+                break
+            mins = max(1, s.block_cooldown_min)
+            say(f"Waiting {mins} minute{'s' if mins != 1 else ''} before trying again "
+                f"(wait {blocks_in_a_row} of {s.block_max_retries}).")
+            time.sleep(mins * 60)
+            batch -= 1  # the blocked attempt doesn't count as a batch
+            continue    # same channels again; newest-first, so the blocked videos come first
+        blocks_in_a_row = 0
+        match = tracker.next_batch(state)
+        if not match:
+            break
+
+    if s.chapter_check and blocks_in_a_row == 0:  # not while YouTube is blocking us
+        from .chapters import ChapterCheck
+        try:
+            ChapterCheck(state, lambda t: (log.write(t), log.flush())).run()
+        except Exception as exc:
+            say(f"Chapter check failed: {exc}")
+
+    if s.jellyfin_refresh and s.jellyfin_api_key:
+        try:
+            say(refresh_jellyfin(s.jellyfin_url, s.jellyfin_api_key))
+        except Exception as exc:
+            say(f"Jellyfin refresh failed: {exc}")
+    return code
 
 
 # --------------------------------------------------------------------------- live progress
