@@ -1115,8 +1115,8 @@ class MainWindow(QMainWindow):
         text = text.replace("\r\n", "\n")
         self.q_progress.feed(text)
         self._q_append(text)
-        if self.q_progress.name:
-            self.q_current["name"] = self.q_progress.name
+        if self.q_progress.label:
+            self.q_current["name"] = self.q_progress.label
         self._q_render()
 
     def _q_error(self, err):
@@ -1131,9 +1131,15 @@ class MainWindow(QMainWindow):
         p, item = self.q_progress, self.q_current
         if item["status"] == "cancelled":
             pass
-        elif p.file and code == 0:
+        elif p.file and (code == 0 or p.total):
             item["status"], item["file"] = "done", p.file
-            item["name"] = Path(p.file).name
+            if p.total:  # a playlist/channel: yt-dlp skips a video it can't get and goes on
+                n = len(p.files)
+                item["name"] = f"{p.playlist or item['url']} — {n} video{'s' if n != 1 else ''}"
+                if code != 0:
+                    item["error"] = p.error or f"yt-dlp exited with code {code}"
+            else:
+                item["name"] = Path(p.file).name
         else:
             item["status"] = "failed"
             item["error"] = item["error"] or p.error or f"yt-dlp exited with code {code}"
@@ -1173,7 +1179,8 @@ class MainWindow(QMainWindow):
         rows = []
         for i in self.q_items:
             extra = {"failed": f" — failed: {i['error']}", "cancelled": " — cancelled",
-                     "done": f" — saved to {Path(i['file']).parent}" if i["file"] else ""}.get(i["status"], "")
+                     "done": (f" — saved to {Path(i['file']).parent}" if i["file"] else "")
+                     + (f" (some videos failed: {i['error']})" if i["error"] else "")}.get(i["status"], "")
             rows.append(f"{marks[i['status']]}  {i['name']}{extra}")
         if rows != [self.q_list.item(k).text() for k in range(self.q_list.count())]:
             self.q_list.clear()
